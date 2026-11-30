@@ -86,15 +86,19 @@ async function loadNewsletters(config: Config) {
   const g = gmail.gmailClient();
   const ids = await gmail.listNewsletterIds(g, config.sourceLabel, config.daysBack);
   const cached = store.getCachedMessages(ids);
-  const messages: store.CachedMessage[] = [];
-  for (const id of ids) {
-    let msg = cached.get(id);
-    if (!msg) {
-      msg = await gmail.fetchMessage(g, id);
+  // A cold cache (first run, or after the weekly prune) means one Gmail call
+  // per message; a few at a time instead of strictly one after another.
+  const missing = ids.filter((id) => !cached.has(id));
+  let next = 0;
+  const worker = async () => {
+    while (next < missing.length) {
+      const msg = await gmail.fetchMessage(g, missing[next++]);
       store.cacheMessage(msg);
+      cached.set(msg.id, msg);
     }
-    messages.push(msg);
-  }
+  };
+  await Promise.all(Array.from({ length: 6 }, worker));
+  const messages = ids.map((id) => cached.get(id)!);
   const sent = store.sentKeys();
   const wordCounts = store.articleWordCounts();
   return messages
@@ -116,7 +120,7 @@ async function loadNewsletters(config: Config) {
         })),
       };
     })
-    .sort((a, b) => (a.date_iso < b.date_iso ? 1 : -1));
+    .sort((a, b) => (a.date_iso < b.date_iso ? 1 : a.date_iso > b.date_iso ? -1 : 0));
 }
 
 app.get("/api/newsletters", async (_req, res) => {

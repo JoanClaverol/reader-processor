@@ -111,7 +111,7 @@ frontend (`frontend/`), built together by `pnpm run build` (which
 - `server/index.ts` — Express JSON API + serves the static frontend. Binds
   `127.0.0.1` only and rejects non-local `Host`/`Origin` headers, so neither
   your LAN nor other websites can reach it.
-- `server/gmail.ts` — Gmail API (googleapis): list/read labeled emails, send
+- `server/gmail.ts` — Gmail API (@googleapis/gmail): list/read labeled emails, send
   EPUB attachments from your own account, manage the sent label.
 - `server/extract.ts` — parses newsletter HTML: pulls candidate article links
   (unwrapping tracking redirects, flagging unsubscribe/social/sponsor junk),
@@ -119,6 +119,9 @@ frontend (`frontend/`), built together by `pnpm run build` (which
   keeps the newsletter's own layout.
 - `server/fetchArticle.ts` — fetches a linked article (http/https only) and
   extracts readable content (@mozilla/readability).
+- `server/safeFetch.ts` — the outbound fetch every article and image goes
+  through: refuses local/private addresses at each redirect hop and caps
+  download size.
 - `server/epub.ts` — EPUB builder (JSZip, book CSS, embedded images).
 - `server/store.ts` — SQLite (better-sqlite3): message cache + fetched-article
   cache + send log.
@@ -129,8 +132,8 @@ frontend (`frontend/`), built together by `pnpm run build` (which
 ## Notes
 
 - Message bodies are cached in SQLite, so only new newsletters hit the Gmail
-  API on page load. Cached messages and articles older than 60 days are pruned
-  at startup; the send log is kept.
+  API on page load. Cached messages and articles older than 7 days are pruned
+  at startup and daily after that; the send log is kept.
 - If an article fails to extract (paywall, JS-only page), the result page shows
   the error and nothing is sent for that item.
 - Junk-link filtering lives in `JUNK_TEXT` / `JUNK_HOSTS` in

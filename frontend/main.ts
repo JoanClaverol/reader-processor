@@ -117,8 +117,26 @@ function dayLabel(iso: string): string {
 }
 
 async function loadNewsletters(): Promise<void> {
-  const resp = await fetch("/api/newsletters");
-  const data = await resp.json();
+  // A dropped connection or a non-JSON answer (a proxy's error page) used to
+  // throw out of here unhandled, leaving the list on "Loading newsletters…"
+  // for good.
+  let resp: Response;
+  let data: Record<string, any>;
+  try {
+    resp = await fetch("/api/newsletters");
+    data = await readJson(resp);
+  } catch (e) {
+    emailList.innerHTML = "";
+    const box = document.createElement("div");
+    box.className = "error-box";
+    box.textContent = `Couldn't reach the server: ${String((e as Error).message ?? e)}`;
+    const retry = document.createElement("button");
+    retry.textContent = "Retry";
+    retry.addEventListener("click", () => void loadNewsletters());
+    box.append(document.createElement("br"), retry);
+    emailList.appendChild(box);
+    return;
+  }
   if (!resp.ok) {
     emailList.innerHTML = "";
     const box = document.createElement("div");
@@ -490,9 +508,9 @@ async function previewItem(item: SelItem): Promise<void> {
     let data: { title?: string; html?: string; error?: string };
     let ok: boolean;
     try {
-      const resp = await fetch(`/api/preview/body/${item.msg_id}`);
+      const resp = await fetch(`/api/preview/body/${encodeURIComponent(item.msg_id)}`);
       ok = resp.ok;
-      data = await resp.json();
+      data = await readJson(resp);
     } catch (e) {
       ok = false;
       data = { error: String(e) };

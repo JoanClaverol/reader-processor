@@ -42,10 +42,14 @@ export function loadConfig(): Config {
   if (!kindleEmail.endsWith("@kindle.com")) {
     throw new Error(`${CONFIG_PATH}: kindle_email must be your @kindle.com address`);
   }
+  const daysBack = Number(raw.days_back ?? 14);
+  if (!Number.isInteger(daysBack) || daysBack < 1) {
+    throw new Error(`${CONFIG_PATH}: days_back must be a whole number of days, 1 or more`);
+  }
   return {
     kindleEmail,
     sourceLabel: String(raw.source_label ?? "newsletter"),
     sentLabel: String(raw.sent_label ?? "kindle-sent"),
-    daysBack: Number(raw.days_back ?? 14),
+    daysBack,
   };
 }

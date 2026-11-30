@@ -2,8 +2,8 @@
 // style: prefer a known text-rich content container (keeps ALL text and
 // images), fall back to Mozilla Readability, then clean the result.
 import { Readability } from "@mozilla/readability";
-import { JSDOM } from "jsdom";
 import { parseHtml, textOf } from "./html";
+import { BlockedAddressError, readCapped, safeFetch } from "./safeFetch";
 
 export const FETCH_HEADERS = {
   "User-Agent":
@@ -162,8 +162,7 @@ function pickFromSrcset(srcset: string): string | null {
  * web articles — newsletter email bodies are never cleaned this way.
  */
 export function cleanArticleHtml(html: string, baseUrl: string): string {
-  const dom = new JSDOM(html);
-  const doc = dom.window.document;
+  const doc = parseHtml(html);
 
   doc.querySelectorAll(JUNK_SELECTORS).forEach((el) => el.remove());
 
@@ -260,11 +259,12 @@ export async function resolveFinalUrl(url: string, hops = 0): Promise<string> {
   // A HEAD can't see HubSpot's JS redirect page; read it to find the way on.
   if (hops < 2 && isHubSpotTracker(landed)) {
     try {
-      const resp = await fetch(landed, {
+      const resp = await safeFetch(landed, {
         headers: FETCH_HEADERS,
         signal: AbortSignal.timeout(8_000),
       });
-      const next = interstitialTarget(resp.url, await resp.text());
+      const page = await readCapped(resp, MAX_PAGE_BYTES);
+      const next = interstitialTarget(resp.url, page?.toString("utf8") ?? "");
       if (next) return resolveFinalUrl(next, hops + 1);
     } catch {
       /* fall through: the tracker URL is still better than nothing */
@@ -281,10 +281,9 @@ async function followRedirects(url: string): Promise<string> {
   for (const method of ["HEAD", "GET"] as const) {
     let resp: Response;
     try {
-      resp = await fetch(url, {
+      resp = await safeFetch(url, {
         method,
         headers: FETCH_HEADERS,
-        redirect: "follow",
         signal: AbortSignal.timeout(8_000),
       });
     } catch {
@@ -296,6 +295,27 @@ async function followRedirects(url: string): Promise<string> {
     if (resp.status !== 405 && resp.status !== 501) return url; // HEAD honoured
   }
   return url;
+}
+
+const MAX_PAGE_BYTES = 15 * 1024 * 1024;
+const NOT_A_PAGE = /^\s*(image|audio|video|font)\/|^\s*application\/(pdf|zip|gzip|octet-stream|epub\+zip)/i;
+
+/**
+ * Parse a fetched page from its bytes, so a page served as ISO-8859-1 or
+ * windows-1252 (plenty of Spanish news sites) keeps its accents instead of
+ * arriving as UTF-8 mojibake.
+ */
+export function parsePage(bytes: Buffer, contentType: string, url: string): Document {
+  // Bytes that decode cleanly as UTF-8 are UTF-8, whatever the labels say (or
+  // don't: jsdom's fallback for an unlabelled page is windows-1252). Only the
+  // rest goes through charset sniffing.
+  try {
+    return parseHtml(new TextDecoder("utf-8", { fatal: true }).decode(bytes), url);
+  } catch {
+    /* not UTF-8 */
+  }
+  const htmlType = /^\s*(text\/html|application\/xhtml\+xml)\b/i.test(contentType);
+  return parseHtml(bytes, url, htmlType ? contentType : undefined);
 }
 
 /** hops counts JS redirect pages already followed, so two can't ping-pong. */
@@ -311,16 +331,26 @@ export async function fetchArticle(url: string, hops = 0): Promise<Article> {
   }
   let resp: Response;
   try {
-    resp = await fetch(url, {
+    resp = await safeFetch(url, {
       headers: FETCH_HEADERS,
-      redirect: "follow",
       signal: AbortSignal.timeout(25_000),
     });
   } catch (e) {
-    throw new FetchError(`fetch failed: ${e}`);
+    throw new FetchError(e instanceof BlockedAddressError ? e.message : `fetch failed: ${e}`);
   }
   const ctype = resp.headers.get("content-type") ?? "";
-  const body = await resp.text().catch(() => "");
+  // A link to a PDF, a video or a download used to be read into memory whole
+  // before anyone looked at what it was.
+  if (resp.ok && NOT_A_PAGE.test(ctype)) {
+    await resp.body?.cancel().catch(() => {});
+    throw new FetchError(`not an HTML page (content-type: ${ctype})`);
+  }
+  const bytes = await readCapped(resp, MAX_PAGE_BYTES).catch(() => Buffer.alloc(0));
+  if (bytes === null) {
+    throw new FetchError(`page is too large to process (over ${MAX_PAGE_BYTES / 1024 / 1024} MB)`);
+  }
+  // Only ever searched for ASCII markers and links; the real decode is below.
+  const body = bytes.toString("utf8");
   const host = hostOf(resp.url);
   if (!resp.ok) {
     // Rate limiting is the one refusal that time alone fixes; calling it a
@@ -337,7 +367,7 @@ export async function fetchArticle(url: string, hops = 0): Promise<Article> {
   }
   const next = hops < 2 ? interstitialTarget(resp.url, body) : null;
   if (next) return fetchArticle(next, hops + 1);
-  const doc = parseHtml(body, resp.url);
+  const doc = parsePage(bytes, ctype, resp.url);
 
   let rawHtml: string;
   let title: string;
