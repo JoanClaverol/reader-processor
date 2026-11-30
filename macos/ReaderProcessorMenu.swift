@@ -131,7 +131,11 @@ final class LauncherApp: NSObject, NSApplicationDelegate {
                 return
             }
             buffer.append(chunk)
-            guard let text = String(data: buffer, encoding: .utf8) else { return }
+            // Only the startup line and the tail of a crash are ever read; an
+            // app left open for weeks must not keep every line it ever logged.
+            if buffer.count > 64 * 1024 { buffer = Data(buffer.suffix(32 * 1024)) }
+            // Lossy on purpose: the cut above can land inside a UTF-8 sequence.
+            let text = String(decoding: buffer, as: UTF8.self)
             DispatchQueue.main.async { self?.serverLogged(text) }
         }
         process.terminationHandler = { [weak self] process in
