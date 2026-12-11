@@ -114,8 +114,10 @@ With a `[llibreta]` block in `config.toml` (see
 [`config.toml.example`](config.toml.example)) the dialog gains a switch, **Keep
 these articles as notes in Llibreta**, on by default. Once the podcast leaves
 the dashboard (shared, opened in NotebookLM, downloaded or copied as text),
-every piece in the PDF is saved as a note of its own: the full text, its source
-and address, and the podcast it went into. The Llibreta titles, tags and
+every article in the PDF is saved as a note of its own: the full text, its
+source and address, and the podcast it went into. Only what you put in a
+podcast is saved, and a roundup whose articles are included is not saved
+itself, since it is just their headlines. The Llibreta titles, tags and
 indexes it like any other capture, so what you listened to can be searched and
 asked about later.
 

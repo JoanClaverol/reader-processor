@@ -12,7 +12,7 @@ import { checkBounces } from "./bounces";
 import { buildEpub, type EpubSection } from "./epub";
 import { minutesFor, wordCountOf } from "./stats";
 import { buildDigest, digestName, htmlToText, podcastPrompts } from "./podcast";
-import { drainOutbox, plainUrl } from "./llibreta";
+import { drainOutbox, noteworthy, plainUrl } from "./llibreta";
 
 const app = express();
 app.disable("x-powered-by");
@@ -559,8 +559,12 @@ app.post("/api/podcast/notes", async (req, res) => {
   }
   const day = new Date().toLocaleDateString("en-US", { month: "short", day: "numeric" });
   const collection = digestName(from, day).title;
+  // Only the news itself: not the roundup the stories were listed in.
+  const keep = noteworthy(pieces.map((r) => ({
+    r, kind: r.item.kind, msgId: r.item.msg_id, pulledIn: r.via !== undefined,
+  }))).map((k) => k.r);
   let queued = 0;
-  for (const r of pieces) {
+  for (const r of keep) {
     const found = r.section.sourceUrl ?? r.item.url ?? null;
     const url = found ? plainUrl(found) : null;
     const text = htmlToText(r.section.html);
@@ -581,7 +585,7 @@ app.post("/api/podcast/notes", async (req, res) => {
     if (added) queued++;
   }
   void drainOutbox(llibreta).catch(() => {});
-  res.json({ queued, already: pieces.length - queued });
+  res.json({ queued, already: keep.length - queued });
 });
 
 app.get("/api/log", (_req, res) => {
