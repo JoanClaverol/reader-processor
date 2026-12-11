@@ -188,23 +188,38 @@ test("toWinAnsi folds what a standard PDF font can't show", () => {
 });
 
 test("podcastPrompts stay inside the customisation box", () => {
-  for (const count of [1, 3, 4, 25, 120]) {
-    for (const roundup of [false, true]) {
-      const prompts = podcastPrompts(count, roundup);
-      for (const style of ["debate", "brief"]) {
-        for (const focus of ["key", "all"]) {
-          const p = prompts[style][focus];
-          assert.ok(p.length <= 500, `${style}/${focus}/${count}: ${p.length} chars`);
-        }
+  for (const count of [1, 2, 3, 4, 25, 120]) {
+    const prompts = podcastPrompts(count);
+    assert.deepEqual(Object.keys(prompts), ["debate", "story", "brief"]);
+    for (const style of ["debate", "story", "brief"]) {
+      for (const focus of ["key", "all"]) {
+        const p = prompts[style][focus];
+        assert.ok(p.length <= 500, `${style}/${focus}/${count}: ${p.length} chars`);
+        // Whole sentences about the listener, never a description of the PDF.
+        assert.match(p, /^I (have|want) /);
+        assert.match(p, /\.$/);
+        assert.doesNotMatch(p, /news pieces|Roundups|undefined|  /);
       }
     }
   }
-  assert.match(podcastPrompts(20, true).debate.key, /^20 news pieces I picked\. Roundups are followed/);
-  assert.match(podcastPrompts(20).debate.key, /Pick the 4-5 stories/);
-  assert.match(podcastPrompts(20).brief.all, /every story in order/);
+  const many = podcastPrompts(20);
+  assert.match(many.debate.key, /Pick the few stories that matter most and, for each, first explain/);
+  assert.match(many.debate.all, /Go through every story and, for each, first explain/);
+  assert.match(many.story.key, /connects the few stories that matter most/);
+  assert.match(many.story.all, /leaving no story out/);
+  assert.match(many.brief.all, /every story, the most important first/);
   // Nothing to choose between with three pieces: both focuses read the same.
-  assert.equal(podcastPrompts(3).debate.key, podcastPrompts(3).debate.all);
-  assert.match(podcastPrompts(1).brief.key, /^One news piece I picked\./);
+  for (const style of ["debate", "story", "brief"]) {
+    assert.equal(podcastPrompts(3)[style].key, podcastPrompts(3)[style].all);
+    assert.equal(podcastPrompts(1)[style].key, podcastPrompts(1)[style].all);
+  }
+  assert.match(podcastPrompts(3).debate.key, /For each story, first explain/);
+  // One piece has no "each story" and no thread to find between stories.
+  const single = podcastPrompts(1);
+  assert.match(single.debate.key, /own\. First explain in plain words/);
+  assert.match(single.story.key, /why this is happening/);
+  assert.doesNotMatch(single.story.key, /Find the thread|stories/);
+  assert.match(single.brief.key, /^I have a few minutes and want to be up to date\. Say in one plain sentence/);
 });
 
 test("roundupLinks drops junk and a sponsor's other links", () => {

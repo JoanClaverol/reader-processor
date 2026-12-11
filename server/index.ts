@@ -500,7 +500,7 @@ app.post("/api/podcast", async (req, res) => {
     text: digest.text,
     words: digest.words,
     pieces: resolved.length,
-    prompts: podcastPrompts(resolved.length, resolved.some((r) => pulled.has(r.item))),
+    prompts: podcastPrompts(resolved.length),
     results,
   });
 });

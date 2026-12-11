@@ -73,8 +73,17 @@ and `/log` shows the send history (stored in the `data/` SQLite db).
 
 No time to read? Tick items and hit **🎧 Podcast** (or `P`). The app joins them
 into one text-only PDF and prepares a prompt for a NotebookLM (Gemini Notebook)
-Audio Overview — **Debate** (two hosts analyse and argue) or **Brief** (what
-happened and why it matters).
+Audio Overview in one of three styles:
+
+- **Debate** — both sides argued out, so you end with an opinion of your own.
+  Pick NotebookLM's *Debate* format.
+- **Story** — one plain explanation of why things are happening. Pick *Deep Dive*.
+- **Brief** — up to date in a few minutes. Pick *Deep Dive* and the *Shorter*
+  length.
+
+Every prompt asks for plain words, examples and images you can picture, and few
+figures. With more than three pieces you also choose between **Key stories**
+(only the few that matter most) and **Every story**.
 
 - **iPhone**: once it says *Ready*, tap **Share to NotebookLM**. That copies the
   prompt and opens the share sheet; pick the Gemini Notebook app and a notebook.

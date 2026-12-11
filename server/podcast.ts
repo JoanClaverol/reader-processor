@@ -134,46 +134,66 @@ export function buildDigest(
 
 // ---------- prompts ----------
 
-export type PodcastStyle = "debate" | "brief";
-/** With many pieces: go deep on the few that matter, or give each its turn. */
+/** What the listener wants out of it: an opinion, an explanation, or the news fast. */
+export type PodcastStyle = "debate" | "story" | "brief";
+/** With many pieces: only the few that matter, or every one in turn. */
 export type PodcastFocus = "key" | "all";
 
 /**
+ * Each prompt says who is listening and what they want to come away with, and
+ * gives the reason behind what it asks for; none describes the PDF, which the
+ * hosts can read for themselves. They are written as plain sentences because
+ * the hosts pick up the register of the prompt.
+ *
  * Kept under 500 characters each: the customisation box has had a limit that
  * Google doesn't document, and a prompt cut off mid-sentence steers worse than
  * a short one.
  */
-export function podcastPrompts(
-  count: number,
-  roundup = false,
-): Record<PodcastStyle, Record<PodcastFocus, string>> {
-  const what =
-    (count === 1 ? "One news piece I picked." : `${count} news pieces I picked.`) +
-    (roundup ? " Roundups are followed by the full articles they link." : "") +
-    " Ignore ads.";
+export function podcastPrompts(count: number): Record<PodcastStyle, Record<PodcastFocus, string>> {
+  const one = count === 1;
   // Up to three pieces there is nothing to choose between: both read the same.
   const many = count > 3;
-  const each = count === 1 ? "Say" : "For each story:";
-  const debate = (focus: PodcastFocus) =>
-    `${what} Make it an analytical discussion, not a summary. ` +
-    (!many ? ""
-      : focus === "key"
-        ? "Pick the 4-5 stories that matter most and go deep on them; give the rest one line each. "
-        : "Cover every story, giving more time to the ones that matter most. ") +
-    `${each} what happened, why it matters, then argue: one host presses on weak evidence ` +
-    "and hype, the other defends the strongest reading. Name sources. Informed listener: " +
-    "no intro fluff, no basics. End with what to watch next.";
-  const brief = (focus: PodcastFocus) =>
-    `${what} Give me a tight briefing. ` +
-    (!many ? ""
-      : focus === "key"
-        ? "Lead with the 4-5 stories that matter most, then the rest in one line each. "
-        : "Go through every story in order. ") +
-    `${each} the source, what happened, why it matters, then move on. No banter, no ` +
-    "tangents, no intro or sign-off fluff. Informed listener. Close with the single most " +
-    "important takeaway.";
+  const why = "because I lose the thread when data piles up";
+
+  const debate = (focus: PodcastFocus) => {
+    const lead = one ? "First explain"
+      : !many ? "For each story, first explain"
+      : focus === "key" ? "Pick the few stories that matter most and, for each, first explain"
+      : "Go through every story and, for each, first explain";
+    return "I have little time and want to finish with a clear opinion of my own. " +
+      `${lead} in plain words what happened and why, with an everyday example or image so I ` +
+      "can picture it. Then disagree for real: one of you makes the strongest case that it " +
+      "matters, the other the strongest case for doubt. Use a figure only when it changes " +
+      `the picture, ${why}. End with what would make each of you change your mind.`;
+  };
+
+  const story = (focus: PodcastFocus) => {
+    const which = many && focus === "key" ? "few stories that matter most" : "stories";
+    const tell = one
+      ? "Tell it as one explanation in plain words: causes first, then consequences."
+      : `Find the thread that connects the ${which} and tell it as one explanation in plain ` +
+        `words: causes first, then consequences${many && focus === "all" ? ", leaving no story out" : ""}.`;
+    return "I want to stay up to date but rarely have time to read, so help me understand why " +
+      `${one ? "this is" : "these things are"} happening, not just what happened. ${tell} ` +
+      "Give each idea a concrete example or an image I can picture, and choose one telling " +
+      `figure over many, ${why}. End with the picture I should keep and one question still open.`;
+  };
+
+  const brief = (focus: PodcastFocus) => {
+    const lead = one ? "Say"
+      : !many ? "For each story, say"
+      : focus === "key" ? "Pick the few stories that matter most and, for each, say"
+      : "Go through every story, the most important first, and for each say";
+    return `I have a few minutes and want to be up to date. ${lead} in one plain sentence what ` +
+      "happened, then why it matters, with a quick comparison or example when it helps me " +
+      `picture it. Keep to ${one ? "the one or two figures that matter" : "one figure per story at most"}, ` +
+      `${why}. Use short sentences and a quick pace so I can follow at first listen. Finish ` +
+      "with the one idea worth keeping from today.";
+  };
+
   return {
     debate: { key: debate("key"), all: debate("all") },
+    story: { key: story("key"), all: story("all") },
     brief: { key: brief("key"), all: brief("all") },
   };
 }
