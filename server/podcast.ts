@@ -91,14 +91,41 @@ function digestBlocks(title: string, sections: PodcastSection[]): Block[] {
   return blocks;
 }
 
-export function buildDigest(sections: PodcastSection[], date = new Date()): Digest {
+/**
+ * What a digest is called: the newsletters it draws on, then the day. Two
+ * exports on one day used to share the name "News digest" whatever was in
+ * them, so a geopolitics one and a tech one could not be told apart in
+ * Downloads or in a notebook's list of sources.
+ */
+export function digestName(from: string[], day: string): { title: string; filename: string } {
+  const names = [...new Set(
+    from.map((n) => n.replace(/\s+/g, " ").trim().slice(0, 40).trim()).filter(Boolean),
+  )];
+  const who =
+    names.length === 0 ? "News digest"
+    : names.length <= 2 ? names.join(" + ")
+    : `${names[0]}, ${names[1]} + ${names.length - 2} more`;
+  // Letters of any script stay; what a file system or a share sheet may choke
+  // on ("elDiario.es | Adelanto", an emoji, a slash) becomes a space.
+  const safe = who
+    .replace(/[^\p{L}\p{N} .,+&'()_-]/gu, " ")
+    .replace(/\s+/g, " ").replace(/^[. ]+/, "").trim();
+  return { title: `${who} — ${day}`, filename: `${safe || "News digest"} ${day}.pdf` };
+}
+
+/** `from` names the newsletters the pieces came out of, in the order picked. */
+export function buildDigest(
+  sections: PodcastSection[],
+  from: string[] = [],
+  date = new Date(),
+): Digest {
   const day = date.toLocaleDateString("en-US", { month: "short", day: "numeric" });
-  const title = `News digest — ${day}`;
+  const { title, filename } = digestName(from, day);
   const blocks = digestBlocks(title, sections);
   const text = blocks.map((b) => b.text).join("\n\n");
   return {
     title,
-    filename: `News digest ${day}.pdf`,
+    filename,
     text,
     pdf: renderPdf(title, blocks),
     words: wordCountOfText(text),

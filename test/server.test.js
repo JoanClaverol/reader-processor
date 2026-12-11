@@ -160,7 +160,7 @@ test("interstitialTarget ignores pages off the tracker and links off it", () => 
 
 // ---------- podcast export ----------
 const zlib = require("node:zlib");
-const { htmlToText, toWinAnsi, podcastPrompts, buildDigest } = require("../dist-server/podcast");
+const { htmlToText, toWinAnsi, podcastPrompts, buildDigest, digestName } = require("../dist-server/podcast");
 
 /** Inflate every content stream of a PDF built by renderPdf. */
 function pdfStreams(pdf) {
@@ -227,12 +227,27 @@ test("buildDigest marks a roundup and the articles pulled in from it", () => {
   assert.match(text, /Source: news\.example \(https:\/\/news\.example\/a\) — linked from "TLDR today"/);
 });
 
+test("digestName names a digest after the newsletters it draws on", () => {
+  const name = (from) => digestName(from, "Dec 11");
+  assert.deepEqual(name(["El Orden Mundial"]),
+    { title: "El Orden Mundial — Dec 11", filename: "El Orden Mundial Dec 11.pdf" });
+  // Two issues of one newsletter are still one name.
+  assert.equal(name(["TLDR", "TLDR AI", "TLDR"]).filename, "TLDR + TLDR AI Dec 11.pdf");
+  assert.equal(name(["A", "B", "C", "D"]).title, "A, B + 2 more — Dec 11");
+  // Nothing a file system refuses, and accents are kept.
+  assert.equal(name(["elDiario.es | Adelanto de noticias"]).filename,
+    "elDiario.es Adelanto de noticias Dec 11.pdf");
+  assert.equal(name(["../Política: “hoy” 🤖"]).filename, "Política hoy Dec 11.pdf");
+  assert.equal(name(["🤖", "  "]).filename, "News digest Dec 11.pdf");
+  assert.equal(name(["x".repeat(90)]).filename, "x".repeat(40) + " Dec 11.pdf");
+});
+
 test("buildDigest makes a PDF whose xref points at every object", () => {
   const long = "<p>" + "word ".repeat(1500) + "</p><p>(parens) and \\ backslash</p>";
   const digest = buildDigest([
     { title: "First piece", html: long, source: "news.example", sourceUrl: "https://news.example/a" },
     { title: "Second piece", html: "<p>Short one.</p>", source: "A Newsletter" },
-  ], new Date(2026, 11, 11));
+  ], [], new Date(2026, 11, 11));
   assert.equal(digest.title, "News digest — Dec 11");
   assert.equal(digest.filename, "News digest Dec 11.pdf");
   assert.match(digest.text, /1\. First piece\n\nSource: news\.example \(https:\/\/news\.example\/a\)\n\n/);

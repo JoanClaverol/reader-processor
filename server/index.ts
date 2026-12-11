@@ -464,13 +464,23 @@ app.post("/api/podcast", async (req, res) => {
   if (resolved.length === 0) {
     return res.status(502).json({ error: "none of the selected items could be loaded", results });
   }
+  // The digest is named after the newsletters its pieces came out of. Each of
+  // these messages was just read to resolve its item, so this is the cache.
+  const from: string[] = [];
+  for (const id of new Set(resolved.map((r) => r.item.msg_id))) {
+    try {
+      from.push(parseSender((await getMessage(g, id)).sender));
+    } catch {
+      /* it goes by the date alone */
+    }
+  }
   const digest = buildDigest(resolved.map((r) => ({
     title: r.section.title,
     html: r.section.html,
     source: r.author,
     sourceUrl: r.section.sourceUrl,
     via: pulled.get(r.item)?.via,
-  })));
+  })), from);
   for (const r of resolved) {
     results.push({ title: r.section.title, ok: true, detail: "" });
     // The log is bookkeeping: a failed write must not cost the user the file.
