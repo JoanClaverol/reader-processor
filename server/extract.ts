@@ -110,6 +110,19 @@ export function extractLinks(html: string, subject = ""): ExtractedLink[] {
   return extractLinksFromDoc(parseHtml(html), subject);
 }
 
+/**
+ * The links of a roundup newsletter (TLDR-style) worth reading in full: what
+ * the dashboard lists, minus a sponsor's other links — the blurb's "(Sponsor)"
+ * headline is already junk, but its "try it free" link beside it is not.
+ */
+export function roundupLinks(html: string, subject = ""): ExtractedLink[] {
+  const links = extractLinks(html, subject);
+  const sponsors = new Set(
+    links.filter((l) => l.junk && /sponsor/i.test(l.title)).map((l) => l.domain),
+  );
+  return links.filter((l) => !l.junk && !sponsors.has(l.domain));
+}
+
 function extractLinksFromDoc(doc: Document, subject: string): ExtractedLink[] {
   const seen = new Map<string, string>();
   const order: string[] = [];

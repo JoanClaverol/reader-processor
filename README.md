@@ -69,6 +69,32 @@ Tick the newsletters/links you want, hit send.
 Sent items are marked ✓, the source email gets a `kindle-sent` label in Gmail,
 and `/log` shows the send history (stored in the `data/` SQLite db).
 
+### Podcast (NotebookLM)
+
+No time to read? Tick items and hit **🎧 Podcast** (or `P`). The app joins them
+into one text-only PDF and prepares a prompt for a NotebookLM (Gemini Notebook)
+Audio Overview — **Debate** (two hosts analyse and argue) or **Brief** (what
+happened and why it matters).
+
+- **iPhone**: once it says *Ready*, tap **Share to NotebookLM**. That copies the
+  prompt and opens the share sheet; pick the Gemini Notebook app and a notebook.
+  Then, in the app: Studio → ✏️ beside Audio Overview → paste → Generate.
+- **Mac**: **Download PDF**, add it to a notebook as a source, **Copy prompt**.
+- If the app won't take the PDF, **Copy text** and add it as a *Copied text*
+  source instead.
+
+For a roundup newsletter (TLDR and the like), tick the whole newsletter and turn
+on **Include the articles … links to** in the dialog: the full text of every
+story it links is fetched and added after it, so the hosts have the articles and
+not just the one-line blurbs. The switch is remembered per sender, sponsor links
+and pages too short to be an article are left out, and with more than three
+pieces you choose between **Key stories** (deep on the 4–5 that matter, a line
+for the rest) and **Every story**.
+
+Preparing and sharing are two taps because Safari only opens the share sheet
+straight after a tap, and fetching articles takes longer than that. Nothing is
+stored: the PDF is built on request and only the log remembers the export.
+
 ### macOS app
 
 Build and install the native dashboard in `~/Applications`:
@@ -123,6 +149,8 @@ frontend (`frontend/`), built together by `pnpm run build` (which
   through: refuses local/private addresses at each redirect hop and caps
   download size.
 - `server/epub.ts` — EPUB builder (JSZip, book CSS, embedded images).
+- `server/podcast.ts` — podcast export: HTML to plain text, a dependency-free
+  text PDF, and the Audio Overview prompts.
 - `server/store.ts` — SQLite (better-sqlite3): message cache + fetched-article
   cache + send log.
 - `frontend/main.ts` — the dashboard UI, compiled to `public/main.js`.

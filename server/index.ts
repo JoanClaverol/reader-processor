@@ -4,12 +4,13 @@ import path from "path";
 import { loadConfig, ROOT, type Config } from "./config";
 import * as store from "./store";
 import * as gmail from "./gmail";
-import { cleanNewsletterHtml, analyzeNewsletter, domainOf } from "./extract";
+import { cleanNewsletterHtml, analyzeNewsletter, domainOf, roundupLinks } from "./extract";
 import { fetchArticle, cleanArticleHtml, resolveFinalUrl, FetchError } from "./fetchArticle";
 import { textOf, wordCountOfText } from "./html";
 import { checkBounces } from "./bounces";
 import { buildEpub, type EpubSection } from "./epub";
 import { minutesFor, wordCountOf } from "./stats";
+import { buildDigest, podcastPrompts } from "./podcast";
 
 const app = express();
 app.disable("x-powered-by");
@@ -220,9 +221,66 @@ function isSendItem(x: unknown): x is SendItem {
   );
 }
 
+interface Resolved {
+  item: SendItem;
+  section: EpubSection;
+  /** The newsletter's sender, or the article's domain. */
+  author: string;
+}
+
+/**
+ * Resolve every item to a section (title + faithful html + source), in the
+ * order given. `concurrency` is for a podcast that pulls in a roundup's twenty
+ * links at once; sends stay one at a time.
+ */
+async function resolveItems(
+  g: gmail.Gmail,
+  items: SendItem[],
+  onFail: (item: SendItem, shown: string, detail: string) => void,
+  concurrency = 1,
+): Promise<Resolved[]> {
+  const resolveOne = async (item: SendItem): Promise<Resolved | null> => {
+    let title: string | null = null;
+    let url: string | null = item.url ?? null;
+    try {
+      const msg = await getMessage(g, item.msg_id);
+      if (item.kind === "body") {
+        return {
+          item,
+          section: { title: msg.subject, html: cleanNewsletterHtml(msg.html, msg.subject) },
+          author: parseSender(msg.sender),
+        };
+      }
+      const article = await getArticleCached(item.url as string);
+      title = article.title;
+      url = article.url;
+      return {
+        item,
+        section: { title: article.title, html: article.html, sourceUrl: article.url },
+        author: domainOf(article.url),
+      };
+    } catch (e) {
+      onFail(item, title ?? url ?? item.msg_id, String((e as Error).message ?? e));
+      return null;
+    }
+  };
+  const slots: (Resolved | null)[] = new Array(items.length).fill(null);
+  let next = 0;
+  const worker = async () => {
+    while (next < items.length) {
+      const i = next++;
+      slots[i] = await resolveOne(items[i]);
+    }
+  };
+  await Promise.all(Array.from({ length: Math.max(1, Math.min(concurrency, items.length)) }, worker));
+  return slots.filter((r): r is Resolved => r !== null);
+}
+
+const isSendItems = (items: unknown[]): items is SendItem[] => items.every(isSendItem);
+
 app.post("/api/send", async (req, res) => {
   const items: unknown[] = Array.isArray(req.body?.items) ? req.body.items : [];
-  if (!items.every(isSendItem)) {
+  if (!isSendItems(items)) {
     return res.status(400).json({ error: "each item needs a msg_id and kind body|link (links need a url)" });
   }
   const bundle: boolean = !!req.body?.bundle && items.length > 1;
@@ -269,36 +327,10 @@ app.post("/api/send", async (req, res) => {
     }
   };
 
-  // Resolve every item to a section (title + faithful html + source).
-  const resolved: { item: SendItem; section: EpubSection; author: string }[] = [];
-  for (const item of items) {
-    let title: string | null = null;
-    let url: string | null = item.url ?? null;
-    try {
-      const msg = await getMessage(g, item.msg_id);
-      if (item.kind === "body") {
-        resolved.push({
-          item,
-          section: { title: msg.subject, html: cleanNewsletterHtml(msg.html, msg.subject) },
-          author: parseSender(msg.sender),
-        });
-      } else {
-        const article = await getArticleCached(item.url as string);
-        title = article.title;
-        url = article.url;
-        resolved.push({
-          item,
-          section: { title: article.title, html: article.html, sourceUrl: article.url },
-          author: domainOf(article.url),
-        });
-      }
-    } catch (e) {
-      const shown = title ?? url ?? item.msg_id;
-      const detail = String((e as Error).message ?? e);
-      logSent(item, shown, "error", detail);
-      results.push({ title: shown, ok: false, detail });
-    }
-  }
+  const resolved = await resolveItems(g, items, (item, shown, detail) => {
+    logSent(item, shown, "error", detail);
+    results.push({ title: shown, ok: false, detail });
+  });
 
   if (bundle && resolved.length > 0) {
     // One book, each item a chapter with its own TOC entry.
@@ -365,6 +397,93 @@ app.post("/api/send", async (req, res) => {
     }
   }
   res.json({ results });
+});
+
+// The selection as one PDF for NotebookLM, plus the prompts for its Audio
+// Overview. Nothing is emailed and nothing is kept: the dashboard hands the
+// file to the phone's share sheet (or a download) itself.
+const MIN_ARTICLE_WORDS = 150;
+
+app.post("/api/podcast", async (req, res) => {
+  const items: unknown[] = Array.isArray(req.body?.items) ? req.body.items : [];
+  if (items.length === 0 || !isSendItems(items)) {
+    return res.status(400).json({ error: "each item needs a msg_id and kind body|link (links need a url)" });
+  }
+  let g: gmail.Gmail;
+  try {
+    g = gmail.gmailClient();
+  } catch (e) {
+    const authRequired = gmail.isAuthError(e);
+    return res.status(authRequired ? 401 : 503).json({
+      error: String((e as Error).message ?? e),
+      code: authRequired ? "gmail_auth_required" : "setup_required",
+    });
+  }
+  // A roundup the user asked to expand brings its article links along, right
+  // after it. `pulled` remembers which items came in that way and from where.
+  const expand = new Set<unknown>(Array.isArray(req.body?.expand) ? req.body.expand : []);
+  const taken = new Set(items.filter((i) => i.kind === "link").map((i) => i.url));
+  const pulled = new Map<SendItem, { via: string; title: string }>();
+  const work: SendItem[] = [];
+  for (const item of items) {
+    work.push(item);
+    if (item.kind !== "body" || !expand.has(item.msg_id)) continue;
+    try {
+      const msg = await getMessage(g, item.msg_id);
+      for (const link of roundupLinks(msg.html, msg.subject)) {
+        if (taken.has(link.url)) continue; // ticked by hand, or linked twice
+        taken.add(link.url);
+        const extra: SendItem = { kind: "link", msg_id: item.msg_id, url: link.url };
+        pulled.set(extra, { via: msg.subject, title: link.title });
+        work.push(extra);
+      }
+    } catch {
+      /* resolveItems reports this same failure for the newsletter itself */
+    }
+  }
+
+  const results: SendResult[] = [];
+  const loaded = await resolveItems(g, work, (item, shown, detail) =>
+    results.push({ title: pulled.get(item)?.title ?? shown, ok: false, detail }), 4);
+  // A link nobody ticked has to earn its place: "manage your subscription" and
+  // login walls fetch fine and say nothing.
+  const resolved = loaded.filter((r) => {
+    if (!pulled.has(r.item) || wordCountOf(r.section.html) >= MIN_ARTICLE_WORDS) return true;
+    results.push({ title: r.section.title, ok: false, detail: "too short to be an article" });
+    return false;
+  });
+  if (resolved.length === 0) {
+    return res.status(502).json({ error: "none of the selected items could be loaded", results });
+  }
+  const digest = buildDigest(resolved.map((r) => ({
+    title: r.section.title,
+    html: r.section.html,
+    source: r.author,
+    sourceUrl: r.section.sourceUrl,
+    via: pulled.get(r.item)?.via,
+  })));
+  for (const r of resolved) {
+    results.push({ title: r.section.title, ok: true, detail: "" });
+    // The log is bookkeeping: a failed write must not cost the user the file.
+    try {
+      store.recordPodcast(
+        r.item.msg_id, r.item.kind, r.section.sourceUrl ?? r.item.url ?? null,
+        r.section.title, `in "${digest.title}"`,
+      );
+    } catch {
+      /* the digest is still good */
+    }
+  }
+  res.json({
+    title: digest.title,
+    filename: digest.filename,
+    pdf_base64: digest.pdf.toString("base64"),
+    text: digest.text,
+    words: digest.words,
+    pieces: resolved.length,
+    prompts: podcastPrompts(resolved.length, resolved.some((r) => pulled.has(r.item))),
+    results,
+  });
 });
 
 app.get("/api/log", (_req, res) => {

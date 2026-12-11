@@ -157,3 +157,99 @@ test("interstitialTarget ignores pages off the tracker and links off it", () => 
   const offTracker = `<a href="https://evil.example/track/x">click here</a>`;
   assert.equal(interstitialTarget(HS_PAGE, offTracker), null);
 });
+
+// ---------- podcast export ----------
+const zlib = require("node:zlib");
+const { htmlToText, toWinAnsi, podcastPrompts, buildDigest } = require("../dist-server/podcast");
+
+/** Inflate every content stream of a PDF built by renderPdf. */
+function pdfStreams(pdf) {
+  const raw = pdf.toString("latin1");
+  const out = [];
+  const re = /\/Length (\d+) \/Filter \/FlateDecode >>\nstream\n/g;
+  for (let m; (m = re.exec(raw)); ) {
+    const start = m.index + m[0].length;
+    out.push(zlib.inflateSync(pdf.subarray(start, start + Number(m[1]))).toString("latin1"));
+  }
+  return out;
+}
+
+test("htmlToText keeps paragraphs apart and drops markup-only content", () => {
+  const text = htmlToText(
+    "<h2>Title</h2><p>First  one.</p><p>Second<br>line.</p>" +
+    "<ul><li>a</li><li><p>b</p></li></ul><script>x()</script><img alt='pic' src='x'>",
+  );
+  assert.equal(text, "Title\nFirst one.\nSecond\nline.\n- a\n- b");
+});
+
+test("toWinAnsi folds what a standard PDF font can't show", () => {
+  assert.equal(toWinAnsi("café “ok” — 5 → 6 ő 🎧 日本").toString("latin1"),
+    "caf\xe9 \x93ok\x94 \x97 5 -> 6 o  ");
+});
+
+test("podcastPrompts stay inside the customisation box", () => {
+  for (const count of [1, 3, 4, 25, 120]) {
+    for (const roundup of [false, true]) {
+      const prompts = podcastPrompts(count, roundup);
+      for (const style of ["debate", "brief"]) {
+        for (const focus of ["key", "all"]) {
+          const p = prompts[style][focus];
+          assert.ok(p.length <= 500, `${style}/${focus}/${count}: ${p.length} chars`);
+        }
+      }
+    }
+  }
+  assert.match(podcastPrompts(20, true).debate.key, /^20 news pieces I picked\. Roundups are followed/);
+  assert.match(podcastPrompts(20).debate.key, /Pick the 4-5 stories/);
+  assert.match(podcastPrompts(20).brief.all, /every story in order/);
+  // Nothing to choose between with three pieces: both focuses read the same.
+  assert.equal(podcastPrompts(3).debate.key, podcastPrompts(3).debate.all);
+  assert.match(podcastPrompts(1).brief.key, /^One news piece I picked\./);
+});
+
+test("roundupLinks drops junk and a sponsor's other links", () => {
+  const { roundupLinks } = require("../dist-server/extract");
+  const links = roundupLinks(
+    '<a href="https://ads.example/x">Search that never fails your agents (Sponsor)</a>' +
+    '<a href="https://ads.example/try">extract content directly from webpages</a>' +
+    '<a href="https://news.example/a">A real story about something (3 minute read)</a>' +
+    '<a href="https://nl.example/unsub">unsubscribe</a>',
+  );
+  assert.deepEqual(links.map((l) => l.url), ["https://news.example/a"]);
+});
+
+test("buildDigest marks a roundup and the articles pulled in from it", () => {
+  const { text } = buildDigest([
+    { title: "TLDR today", html: "<p>Blurbs.</p>", source: "TLDR" },
+    { title: "Story", html: "<p>Full text.</p>", source: "news.example", sourceUrl: "https://news.example/a", via: "TLDR today" },
+  ]);
+  assert.match(text, /Source: TLDR\n\nThis is a roundup newsletter\./);
+  assert.match(text, /Source: news\.example \(https:\/\/news\.example\/a\) — linked from "TLDR today"/);
+});
+
+test("buildDigest makes a PDF whose xref points at every object", () => {
+  const long = "<p>" + "word ".repeat(1500) + "</p><p>(parens) and \\ backslash</p>";
+  const digest = buildDigest([
+    { title: "First piece", html: long, source: "news.example", sourceUrl: "https://news.example/a" },
+    { title: "Second piece", html: "<p>Short one.</p>", source: "A Newsletter" },
+  ], new Date(2026, 11, 11));
+  assert.equal(digest.title, "News digest — Dec 11");
+  assert.equal(digest.filename, "News digest Dec 11.pdf");
+  assert.match(digest.text, /1\. First piece\n\nSource: news\.example \(https:\/\/news\.example\/a\)\n\n/);
+
+  const raw = digest.pdf.toString("latin1");
+  assert.ok(raw.startsWith("%PDF-1.4\n"));
+  const startxref = Number(/startxref\n(\d+)\n%%EOF\n$/.exec(raw)[1]);
+  assert.equal(raw.slice(startxref, startxref + 5), "xref\n");
+  const offsets = [...raw.slice(startxref).matchAll(/^(\d{10}) 00000 n $/gm)].map((m) => Number(m[1]));
+  offsets.forEach((offset, i) => {
+    assert.ok(raw.startsWith(`${i + 1} 0 obj\n`, offset), `object ${i + 1} at ${offset}`);
+  });
+
+  const pages = pdfStreams(digest.pdf);
+  assert.ok(pages.length > 1, "1500 words need more than one page");
+  assert.equal(Number(/\/Count (\d+)/.exec(raw)[1]), pages.length);
+  const all = pages.join("");
+  assert.ok(all.includes("(2. Second piece) Tj"));
+  assert.ok(all.includes("(\\(parens\\) and \\\\ backslash) Tj"));
+});
