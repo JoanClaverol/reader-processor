@@ -707,6 +707,15 @@ async function copyText(text: string): Promise<boolean> {
   }
 }
 
+function downloadPdf(file: File): void {
+  const url = URL.createObjectURL(file);
+  const a = document.createElement("a");
+  a.href = url;
+  a.download = file.name;
+  a.click();
+  setTimeout(() => URL.revokeObjectURL(url), 10_000);
+}
+
 function openPodcastDialog(items: SelItem[]): void {
   if (items.length === 0) return;
   const token = ++podcastToken;
@@ -736,12 +745,14 @@ function openPodcastDialog(items: SelItem[]): void {
     </div>
     <div class="pod-actions">
       <button id="pod-share" disabled>Share to NotebookLM</button>
+      <button id="pod-open" class="hidden" disabled>Open NotebookLM</button>
       <button id="pod-download" class="ghost" disabled>Download PDF</button>
       <button id="pod-copy-prompt" class="ghost" disabled>Copy prompt</button>
       <button id="pod-copy-text" class="ghost" disabled>Copy text</button>
     </div>
     <p id="pod-note" class="pod-note" aria-live="polite"></p>
-    <p class="pod-hint">In NotebookLM: Studio → ✏️ beside Audio Overview → paste the prompt →
+    <p class="pod-hint">In NotebookLM: <span id="pod-desktop-hint" class="hidden">Create new → drop
+      the PDF from Downloads → </span>Studio → ✏️ beside Audio Overview → paste the prompt →
       Generate.<span id="pod-brief-hint"> For a brief, also pick the Shorter length.</span></p>
     <ul id="pod-fails" class="toast-fails"></ul>`;
 
@@ -753,11 +764,24 @@ function openPodcastDialog(items: SelItem[]): void {
   const briefHint = $("pod-brief-hint");
   const focusEl = $("pod-focus");
   const failsEl = $("pod-fails");
+  const desktopHint = $("pod-desktop-hint");
   const shareBtn = $<HTMLButtonElement>("pod-share");
+  const openBtn = $<HTMLButtonElement>("pod-open");
   const downloadBtn = $<HTMLButtonElement>("pod-download");
   const copyPromptBtn = $<HTMLButtonElement>("pod-copy-prompt");
   const copyTextBtn = $<HTMLButtonElement>("pod-copy-text");
-  const buttons = [shareBtn, downloadBtn, copyPromptBtn, copyTextBtn];
+  const buttons = [shareBtn, openBtn, downloadBtn, copyPromptBtn, copyTextBtn];
+
+  // The share sheet only leads to NotebookLM where its app is installed: a
+  // phone or tablet. Safari on a Mac can share files too, but to nowhere
+  // useful, so a computer gets the web version in a new tab instead.
+  const phone =
+    navigator.maxTouchPoints > 0 &&
+    typeof navigator.share === "function" &&
+    !!navigator.canShare?.({ files: [new File([""], "podcast.pdf", { type: "application/pdf" })] });
+  shareBtn.classList.toggle("hidden", !phone);
+  openBtn.classList.toggle("hidden", phone);
+  desktopHint.classList.toggle("hidden", phone);
   const radios = (name: string) =>
     [...modalContent.querySelectorAll<HTMLInputElement>(`input[name="${name}"]`)];
 
@@ -847,10 +871,6 @@ function openPodcastDialog(items: SelItem[]): void {
     // With a handful of pieces there is nothing to choose between.
     focusEl.classList.toggle("hidden", pieces <= 3);
 
-    const canShare =
-      typeof navigator.share === "function" && !!navigator.canShare?.({ files: [digest.file] });
-    shareBtn.classList.toggle("hidden", !canShare);
-    downloadBtn.classList.toggle("ghost", canShare);
     for (const b of buttons) b.disabled = false;
   };
 
@@ -881,6 +901,14 @@ function openPodcastDialog(items: SelItem[]): void {
     roundupsEl.appendChild(label);
   }
 
+  // Once the export has left the dashboard its items are done with.
+  const clearSelection = (): void => {
+    for (const item of items) selected.delete(selKey(item.kind, item.msg_id, item.url));
+    updateSendBtn();
+    const active = newsletters.find((n) => n.id === activeId);
+    if (active) renderItems(active);
+  };
+
   shareBtn.addEventListener("click", async () => {
     if (!digest) return;
     const { file, prompts } = digest;
@@ -897,20 +925,32 @@ function openPodcastDialog(items: SelItem[]): void {
     note(copied
       ? "Shared. The prompt is on your clipboard — paste it in NotebookLM."
       : "Shared. Now tap Copy prompt and paste it in NotebookLM.");
-    for (const item of items) selected.delete(selKey(item.kind, item.msg_id, item.url));
-    updateSendBtn();
-    const active = newsletters.find((n) => n.id === activeId);
-    if (active) renderItems(active);
+    clearSelection();
+  });
+
+  // The computer's version of sharing. Everything starts inside the click and
+  // in this order: the clipboard is only writable while this page has the
+  // focus, and a tab opened after an await is a blocked pop-up.
+  openBtn.addEventListener("click", async () => {
+    if (!digest) return;
+    const copying = copyText(digest.prompts[style][focus]);
+    downloadPdf(digest.file);
+    const tab = window.open("https://notebooklm.google.com/", "_blank");
+    if (tab) tab.opener = null;
+    const copied = await copying;
+    note(
+      (tab ? "" : "The browser blocked the new tab — open notebooklm.google.com yourself. ") +
+        (copied
+          ? "The PDF is in Downloads and the prompt is on your clipboard."
+          : "The PDF is in Downloads. The clipboard refused the prompt — use Copy prompt."),
+      !tab || !copied,
+    );
+    clearSelection();
   });
 
   downloadBtn.addEventListener("click", () => {
     if (!digest) return;
-    const url = URL.createObjectURL(digest.file);
-    const a = document.createElement("a");
-    a.href = url;
-    a.download = digest.file.name;
-    a.click();
-    setTimeout(() => URL.revokeObjectURL(url), 10_000);
+    downloadPdf(digest.file);
     note("Downloaded. Add it to a notebook as a source, then copy the prompt.");
   });
 
