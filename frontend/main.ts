@@ -681,7 +681,13 @@ function showResults(results: SendResult[]): void {
 // for it is still fresh, and fetching the articles outlasts that — a single
 // "prepare and share" button fails with NotAllowedError on a slow article.
 
-type PodcastStyle = "debate" | "brief";
+type PodcastStyle = "debate" | "story" | "brief";
+// Which of NotebookLM's own formats suits each prompt; the prompt cannot pick it.
+const PODCAST_FORMAT: Record<PodcastStyle, string> = {
+  debate: "the Debate format",
+  story: "the Deep Dive format",
+  brief: "the Deep Dive format and the Shorter length",
+};
 type PodcastFocus = "key" | "all";
 interface PodcastDigest {
   file: File;
@@ -719,7 +725,8 @@ function downloadPdf(file: File): void {
 function openPodcastDialog(items: SelItem[]): void {
   if (items.length === 0) return;
   const token = ++podcastToken;
-  let style: PodcastStyle = localStorage.getItem("podcastStyle") === "brief" ? "brief" : "debate";
+  const savedStyle = localStorage.getItem("podcastStyle");
+  let style: PodcastStyle = savedStyle === "brief" || savedStyle === "story" ? savedStyle : "debate";
   let focus: PodcastFocus = localStorage.getItem("podcastFocus") === "all" ? "all" : "key";
   let digest: PodcastDigest | null = null;
   // Whole newsletters in the selection that link somewhere.
@@ -733,13 +740,15 @@ function openPodcastDialog(items: SelItem[]): void {
     <p id="pod-status"><span class="spinner"></span><span id="pod-status-text"></span></p>
     <div class="pod-styles" role="radiogroup" aria-label="Podcast style">
       <label><input type="radio" name="pod-style" value="debate">
-        <span><strong>Debate</strong><small>Two hosts analyse the pieces and argue about them</small></span></label>
+        <span><strong>Debate</strong><small>Both sides argued out, so you can form your own opinion</small></span></label>
+      <label><input type="radio" name="pod-style" value="story">
+        <span><strong>Story</strong><small>One clear explanation of why things are happening</small></span></label>
       <label><input type="radio" name="pod-style" value="brief">
-        <span><strong>Brief</strong><small>What happened and why it matters, nothing else</small></span></label>
+        <span><strong>Brief</strong><small>Up to date in a few minutes</small></span></label>
     </div>
     <div id="pod-focus" class="pod-styles hidden" role="radiogroup" aria-label="Coverage">
       <label><input type="radio" name="pod-focus" value="key">
-        <span><strong>Key stories</strong><small>Deep on the 4–5 that matter most, one line for the rest</small></span></label>
+        <span><strong>Key stories</strong><small>Only the few that matter most</small></span></label>
       <label><input type="radio" name="pod-focus" value="all">
         <span><strong>Every story</strong><small>Each one gets its turn</small></span></label>
     </div>
@@ -753,7 +762,7 @@ function openPodcastDialog(items: SelItem[]): void {
     <p id="pod-note" class="pod-note" aria-live="polite"></p>
     <p class="pod-hint">In NotebookLM: <span id="pod-desktop-hint" class="hidden">Create new → drop
       the PDF from Downloads → </span>Studio → ✏️ beside Audio Overview → paste the prompt →
-      Generate.<span id="pod-brief-hint"> For a brief, also pick the Shorter length.</span></p>
+      Generate. Before generating, pick <span id="pod-format-hint"></span> there.</p>
     <ul id="pod-fails" class="toast-fails"></ul>`;
 
   // Resolved once: after an await these ids may belong to another dialog.
@@ -761,7 +770,7 @@ function openPodcastDialog(items: SelItem[]): void {
   const statusText = $("pod-status-text");
   const spinner = statusEl.querySelector(".spinner") as HTMLElement;
   const noteEl = $("pod-note");
-  const briefHint = $("pod-brief-hint");
+  const formatHint = $("pod-format-hint");
   const focusEl = $("pod-focus");
   const failsEl = $("pod-fails");
   const desktopHint = $("pod-desktop-hint");
@@ -792,7 +801,7 @@ function openPodcastDialog(items: SelItem[]): void {
   const showChoices = (): void => {
     for (const r of radios("pod-style")) r.checked = r.value === style;
     for (const r of radios("pod-focus")) r.checked = r.value === focus;
-    briefHint.classList.toggle("hidden", style !== "brief");
+    formatHint.textContent = PODCAST_FORMAT[style];
   };
   for (const r of radios("pod-style")) {
     r.addEventListener("change", () => {
