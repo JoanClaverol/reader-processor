@@ -86,6 +86,19 @@ export function plainUrl(url: string): string {
   return u.href;
 }
 
+/**
+ * The pieces of a podcast worth keeping as notes. A roundup newsletter whose
+ * articles were pulled in is left out: it is one line per story, and each
+ * story is already there whole. A newsletter that is itself the piece (an
+ * essay, or a roundup none of whose links could be fetched) stays.
+ */
+export function noteworthy<T extends { kind: string; msgId: string; pulledIn: boolean }>(
+  pieces: T[],
+): T[] {
+  const expanded = new Set(pieces.filter((p) => p.pulledIn).map((p) => p.msgId));
+  return pieces.filter((p) => !(p.kind === "body" && expanded.has(p.msgId)));
+}
+
 /** How long to wait before try number `attempts + 1`: a minute, then longer, up to six hours. */
 export function retryDelayMs(attempts: number): number {
   const steps = [1, 5, 15, 60, 180, 360];

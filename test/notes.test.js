@@ -12,7 +12,7 @@ const test = require("node:test");
 const assert = require("node:assert/strict");
 const { parseLlibreta } = require("../dist-server/config");
 const store = require("../dist-server/store");
-const { postArticle, drainOutbox, retryDelayMs, plainUrl, RejectedError } = require("../dist-server/llibreta");
+const { postArticle, drainOutbox, retryDelayMs, plainUrl, noteworthy, RejectedError } = require("../dist-server/llibreta");
 
 const piece = (over = {}) => ({
   externalId: "https://example.com/a",
@@ -91,6 +91,21 @@ test("plainUrl drops tracking so one article has one address", () => {
   );
   assert.equal(plainUrl("https://example.com/a?id=7&fbclid=x"), "https://example.com/a?id=7");
   assert.equal(plainUrl("not a url"), "not a url");
+});
+
+test("noteworthy keeps the news and drops the roundup it was listed in", () => {
+  const p = (name, kind, msgId, pulledIn = false) => ({ name, kind, msgId, pulledIn });
+  const kept = noteworthy([
+    p("roundup", "body", "m1"),
+    p("story a", "link", "m1", true),
+    p("story b", "link", "m1", true),
+    p("essay", "body", "m2"), // a newsletter that is itself the piece
+    p("ticked by hand", "link", "m2"),
+    p("roundup with no story fetched", "body", "m3"),
+  ]).map((x) => x.name);
+  assert.deepEqual(kept, [
+    "story a", "story b", "essay", "ticked by hand", "roundup with no story fetched",
+  ]);
 });
 
 test("retryDelayMs backs off from a minute to six hours", () => {
