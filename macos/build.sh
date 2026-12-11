@@ -32,6 +32,8 @@ cat > "$APP/Contents/Info.plist" <<'PLIST'
   <key>CFBundleShortVersionString</key><string>0.1.0</string>
   <key>LSMinimumSystemVersion</key><string>13.0</string>
   <key>NSHighResolutionCapable</key><true/>
+  <key>NSAppTransportSecurity</key>
+  <dict><key>NSAllowsLocalNetworking</key><true/></dict>
   <key>ReaderProcessorRepoRoot</key><string>REPO_ROOT_PLACEHOLDER</string>
   <key>CFBundleURLTypes</key>
   <array>
@@ -60,7 +62,7 @@ iconutil -c icns "$ICONSET" -o "$APP/Contents/Resources/AppIcon.icns"
 # Without an explicit -target, swiftc stamps the build host's macOS as the
 # minimum, so the LSMinimumSystemVersion above would be a decorative claim the
 # binary contradicts.
-swiftc -O -target "$(uname -m)-apple-macos13.0" -framework AppKit \
+swiftc -O -target "$(uname -m)-apple-macos13.0" -framework AppKit -framework WebKit \
   -o "$APP/Contents/MacOS/ReaderProcessor" "$HERE/ReaderProcessorMenu.swift"
 
 # Ad-hoc sign so Gatekeeper doesn't nag about a locally built bundle.

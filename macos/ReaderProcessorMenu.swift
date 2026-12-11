@@ -1,9 +1,15 @@
 // Reader Processor macOS launcher.
 //
-// Owns the local Node server and a dedicated Chrome app-mode process. Quitting
-// either app stops the other, so no server is left holding the port or SQLite.
+// Owns the local Node server and shows its dashboard in a window of its own.
+// Quitting the app, or closing that window, stops the server, so nothing is
+// left holding the port or SQLite.
+//
+// The dashboard used to open in a Chrome app-mode process with a profile of
+// its own. That put a second icon in the Dock, needed Chrome installed, and
+// opened every outside link in a profile signed in to nothing.
 
 import AppKit
+import WebKit
 
 let repoPath = Bundle.main.object(forInfoDictionaryKey: "ReaderProcessorRepoRoot") as? String
     ?? "\(NSHomeDirectory())/Developer/reader-processor"
@@ -37,8 +43,12 @@ final class LauncherApp: NSObject, NSApplicationDelegate {
     private var serverPipe: Pipe?
     private var serverLog = ""
     private var authProcess: Process?
-    private var chromeProcess: Process?
     private var isTerminating = false
+
+    private var mainWindow: NSWindow?
+    private var webView: WKWebView?
+    private var dashboardPort: Int?
+    private var downloads: [ObjectIdentifier: URL] = [:]
 
     private var loadingWindow: NSWindow!
     private var loadingLabel: NSTextField!
@@ -57,8 +67,8 @@ final class LauncherApp: NSObject, NSApplicationDelegate {
     func applicationShouldHandleReopen(
         _ sender: NSApplication, hasVisibleWindows: Bool
     ) -> Bool {
-        if let chromeProcess, chromeProcess.isRunning {
-            chromeApplication()?.activate(options: [.activateAllWindows, .activateIgnoringOtherApps])
+        if let mainWindow {
+            mainWindow.makeKeyAndOrderFront(nil)
         } else if state.process == nil {
             showLoadingWindow()
             startServer()
@@ -69,12 +79,11 @@ final class LauncherApp: NSObject, NSApplicationDelegate {
     }
 
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool {
-        chromeProcess == nil
+        true
     }
 
     func applicationWillTerminate(_ notification: Notification) {
         isTerminating = true
-        if let chromeProcess, chromeProcess.isRunning { chromeProcess.terminate() }
         killServer()
         if let authProcess, authProcess.isRunning { authProcess.terminate() }
     }
@@ -167,8 +176,6 @@ final class LauncherApp: NSObject, NSApplicationDelegate {
         teardownServerPipe()
         state = .stopped
         guard !isTerminating else { return }
-        chromeProcess?.terminate()
-        chromeProcess = nil
         if status != 0 {
             alert(
                 "Server stopped unexpectedly",
@@ -193,7 +200,7 @@ final class LauncherApp: NSObject, NSApplicationDelegate {
             DispatchQueue.main.async {
                 guard let self, case .running = self.state else { return }
                 if response != nil {
-                    self.openChrome(port: port)
+                    self.openDashboard(port: port)
                 } else {
                     DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) {
                         self.pollUntilReady(port: port, attempts: attempts - 1)
@@ -223,95 +230,92 @@ final class LauncherApp: NSObject, NSApplicationDelegate {
         if process.isRunning { kill(process.processIdentifier, SIGKILL) }
     }
 
-    // MARK: - Chrome lifecycle
+    // MARK: - Dashboard window
 
-    private func openChrome(port: Int) {
-        guard let chrome = NSWorkspace.shared.urlForApplication(
-            withBundleIdentifier: "com.google.Chrome")
-        else {
-            alert("Can't find Google Chrome", "Install Google Chrome and try again.")
-            NSApp.terminate(nil)
+    // Runs in the page before its own scripts. The window has no tabs and no
+    // browser chrome, so the two things the dashboard asks a browser for are
+    // handed to the app instead: a new tab becomes the default browser, and the
+    // clipboard is written natively (WebKit only allows that inside a click,
+    // and the podcast dialog copies its prompt after one).
+    private static let bridgeScript = """
+        (() => {
+          const native = window.webkit.messageHandlers.readerProcessor;
+          window.open = (url) => {
+            native.postMessage({ type: "open", url: String(new URL(url, location.href)) });
+            return { closed: false, opener: null, close() {}, focus() {} };
+          };
+          const writeText = (text) => {
+            native.postMessage({ type: "copy", text: String(text) });
+            return Promise.resolve();
+          };
+          if (navigator.clipboard) navigator.clipboard.writeText = writeText;
+          else Object.defineProperty(navigator, "clipboard", { value: { writeText } });
+        })();
+        """
+
+    private func openDashboard(port: Int) {
+        guard let url = URL(string: "http://localhost:\(port)/") else { return }
+        dashboardPort = port
+        if let webView {
+            webView.load(URLRequest(url: url))
             return
         }
 
-        let appSupport = FileManager.default.urls(
-            for: .applicationSupportDirectory, in: .userDomainMask)[0]
-        let profile = appSupport.appendingPathComponent("Reader Processor/Chrome", isDirectory: true)
-        do {
-            try FileManager.default.createDirectory(
-                at: profile, withIntermediateDirectories: true)
-        } catch {
-            alert("Couldn't prepare Chrome", error.localizedDescription)
-            NSApp.terminate(nil)
-            return
-        }
+        let configuration = WKWebViewConfiguration()
+        configuration.userContentController.add(self, name: "readerProcessor")
+        configuration.userContentController.addUserScript(
+            WKUserScript(
+                source: Self.bridgeScript, injectionTime: .atDocumentStart, forMainFrameOnly: true))
+        let webView = WKWebView(
+            frame: NSRect(x: 0, y: 0, width: 1280, height: 860), configuration: configuration)
+        webView.navigationDelegate = self
+        webView.uiDelegate = self
+        if #available(macOS 13.3, *) { webView.isInspectable = true }
 
-        // A force-quit can leave this dedicated profile's Chrome alive. Chrome
-        // would hand it the new URL and make our new child exit immediately.
-        if let staleChrome = lockedChromeApplication(profile: profile) {
-            loadingLabel.stringValue = "Closing the previous Chrome window..."
-            staleChrome.terminate()
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.8) { [weak self] in
-                if !staleChrome.isTerminated { staleChrome.forceTerminate() }
-                DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) {
-                    self?.launchChrome(at: chrome, profile: profile, port: port)
-                }
-            }
-            return
-        }
+        let window = NSWindow(
+            contentRect: webView.frame,
+            styleMask: [.titled, .closable, .miniaturizable, .resizable],
+            backing: .buffered,
+            defer: false)
+        window.title = "Reader Processor"
+        window.minSize = NSSize(width: 380, height: 480)
+        window.isReleasedWhenClosed = false
+        window.contentView = webView
+        window.center()
+        window.setFrameAutosaveName("Dashboard")
 
-        launchChrome(at: chrome, profile: profile, port: port)
+        self.webView = webView
+        mainWindow = window
+        // The window comes forward once the page is in it (didFinish below);
+        // until then the small loading window is what the user sees.
+        webView.load(URLRequest(url: url))
     }
 
-    private func launchChrome(at chrome: URL, profile: URL, port: Int) {
-        loadingLabel.stringValue = "Opening Reader Processor in Chrome..."
-        let process = Process()
-        process.executableURL = chrome.appendingPathComponent("Contents/MacOS/Google Chrome")
-        process.arguments = [
-            "--app=http://localhost:\(port)/",
-            "--user-data-dir=\(profile.path)",
-            "--no-first-run",
-            "--no-default-browser-check",
-            "--disable-background-mode",
-        ]
-        process.standardOutput = FileHandle.nullDevice
-        process.standardError = FileHandle.nullDevice
-        process.terminationHandler = { [weak self] terminated in
-            DispatchQueue.main.async { self?.chromeExited(terminated) }
-        }
-        do {
-            try process.run()
-        } catch {
-            alert("Couldn't open Chrome", error.localizedDescription)
-            NSApp.terminate(nil)
-            return
-        }
-        chromeProcess = process
+    private func showDashboard() {
+        guard let mainWindow, !mainWindow.isVisible else { return }
+        mainWindow.makeKeyAndOrderFront(nil)
         loadingWindow.orderOut(nil)
-        chromeApplication()?.activate(options: [.activateAllWindows, .activateIgnoringOtherApps])
+        NSApp.activate(ignoringOtherApps: true)
     }
 
-    private func lockedChromeApplication(profile: URL) -> NSRunningApplication? {
-        let lock = profile.appendingPathComponent("SingletonLock")
-        guard let target = try? FileManager.default.destinationOfSymbolicLink(atPath: lock.path),
-            let pidText = target.split(separator: "-").last,
-            let pid = Int32(pidText),
-            let application = NSRunningApplication(processIdentifier: pid),
-            application.bundleIdentifier == "com.google.Chrome"
-        else { return nil }
-        return application
+    /// The dashboard itself, as opposed to anything it links to.
+    private func isDashboard(_ url: URL) -> Bool {
+        url.scheme == "http" && url.port == dashboardPort
+            && (url.host == "localhost" || url.host == "127.0.0.1")
     }
 
-    private func chromeApplication() -> NSRunningApplication? {
-        guard let chromeProcess else { return nil }
-        return NSRunningApplication(processIdentifier: chromeProcess.processIdentifier)
+    private func openInBrowser(_ url: URL) {
+        guard url.scheme == "https" || url.scheme == "http" else { return }
+        NSWorkspace.shared.open(url)
     }
 
-    private func chromeExited(_ process: Process) {
-        guard process === chromeProcess else { return }
-        chromeProcess = nil
-        if !isTerminating { NSApp.terminate(nil) }
+    @objc private func reloadDashboard() {
+        webView?.reload()
     }
+
+    @objc private func zoomIn() { webView.map { $0.pageZoom = min($0.pageZoom + 0.1, 3) } }
+    @objc private func zoomOut() { webView.map { $0.pageZoom = max($0.pageZoom - 0.1, 0.5) } }
+    @objc private func zoomReset() { webView?.pageZoom = 1 }
 
     // MARK: - Gmail authentication
 
@@ -374,7 +378,8 @@ final class LauncherApp: NSObject, NSApplicationDelegate {
             }
         }
         alert("Gmail connected", "Reader Processor can now access your newsletters.\(note)")
-        chromeApplication()?.activate(options: [.activateAllWindows, .activateIgnoringOtherApps])
+        webView?.reload()
+        mainWindow?.makeKeyAndOrderFront(nil)
     }
 
     // MARK: - Window and menu
@@ -398,10 +403,59 @@ final class LauncherApp: NSObject, NSApplicationDelegate {
         authItem.target = self
         appMenu.addItem(authItem)
         appMenu.addItem(.separator())
+        appMenu.addItem(
+            withTitle: "Hide Reader Processor", action: #selector(NSApplication.hide(_:)),
+            keyEquivalent: "h")
+        let hideOthers = appMenu.addItem(
+            withTitle: "Hide Others", action: #selector(NSApplication.hideOtherApplications(_:)),
+            keyEquivalent: "h")
+        hideOthers.keyEquivalentModifierMask = [.command, .option]
+        appMenu.addItem(.separator())
         let quit = NSMenuItem(
             title: "Quit Reader Processor", action: #selector(quit), keyEquivalent: "q")
         quit.target = self
         appMenu.addItem(quit)
+
+        // A web view only gets Cmd-C, Cmd-V and friends through menu items that
+        // send these actions down the responder chain.
+        let edit = NSMenu(title: "Edit")
+        edit.addItem(withTitle: "Undo", action: Selector(("undo:")), keyEquivalent: "z")
+        let redo = edit.addItem(withTitle: "Redo", action: Selector(("redo:")), keyEquivalent: "z")
+        redo.keyEquivalentModifierMask = [.command, .shift]
+        edit.addItem(.separator())
+        edit.addItem(withTitle: "Cut", action: #selector(NSText.cut(_:)), keyEquivalent: "x")
+        edit.addItem(withTitle: "Copy", action: #selector(NSText.copy(_:)), keyEquivalent: "c")
+        edit.addItem(withTitle: "Paste", action: #selector(NSText.paste(_:)), keyEquivalent: "v")
+        edit.addItem(
+            withTitle: "Select All", action: #selector(NSText.selectAll(_:)), keyEquivalent: "a")
+        let editItem = NSMenuItem()
+        editItem.submenu = edit
+        mainMenu.addItem(editItem)
+
+        let view = NSMenu(title: "View")
+        for (title, action, key) in [
+            ("Reload", #selector(reloadDashboard), "r"),
+            ("Actual Size", #selector(zoomReset), "0"),
+            ("Zoom In", #selector(zoomIn), "+"),
+            ("Zoom Out", #selector(zoomOut), "-"),
+        ] {
+            view.addItem(withTitle: title, action: action, keyEquivalent: key).target = self
+        }
+        let viewItem = NSMenuItem()
+        viewItem.submenu = view
+        mainMenu.addItem(viewItem)
+
+        let window = NSMenu(title: "Window")
+        window.addItem(
+            withTitle: "Minimize", action: #selector(NSWindow.performMiniaturize(_:)),
+            keyEquivalent: "m")
+        window.addItem(
+            withTitle: "Close", action: #selector(NSWindow.performClose(_:)), keyEquivalent: "w")
+        let windowItem = NSMenuItem()
+        windowItem.submenu = window
+        mainMenu.addItem(windowItem)
+        NSApp.windowsMenu = window
+
         NSApp.mainMenu = mainMenu
     }
 
@@ -490,8 +544,190 @@ final class LauncherApp: NSObject, NSApplicationDelegate {
     }
 }
 
+// MARK: - The page asking for something
+
+extension LauncherApp: WKScriptMessageHandler {
+    func userContentController(
+        _ userContentController: WKUserContentController, didReceive message: WKScriptMessage
+    ) {
+        // Only the dashboard's own page gets to reach the clipboard or the
+        // browser; a newsletter is previewed in a sandboxed frame without scripts.
+        let origin = message.frameInfo.securityOrigin
+        guard message.frameInfo.isMainFrame, origin.port == dashboardPort,
+            origin.host == "localhost" || origin.host == "127.0.0.1",
+            let body = message.body as? [String: Any], let type = body["type"] as? String
+        else { return }
+        switch type {
+        case "copy":
+            guard let text = body["text"] as? String else { return }
+            NSPasteboard.general.clearContents()
+            NSPasteboard.general.setString(text, forType: .string)
+        case "open":
+            if let text = body["url"] as? String, let url = URL(string: text) { openInBrowser(url) }
+        default:
+            break
+        }
+    }
+}
+
+// MARK: - Where the window may go
+
+extension LauncherApp: WKNavigationDelegate {
+    func webView(
+        _ webView: WKWebView, decidePolicyFor navigationAction: WKNavigationAction,
+        decisionHandler: @escaping (WKNavigationActionPolicy) -> Void
+    ) {
+        if navigationAction.shouldPerformDownload {
+            decisionHandler(.download)
+            return
+        }
+        guard let url = navigationAction.request.url else {
+            decisionHandler(.cancel)
+            return
+        }
+        // Only the top of the window is held to the dashboard: the preview
+        // frame is filled in by the page and sandboxed.
+        guard navigationAction.targetFrame?.isMainFrame ?? true else {
+            decisionHandler(.allow)
+            return
+        }
+        if isDashboard(url) || url.scheme == "about" || url.scheme == "blob" {
+            decisionHandler(.allow)
+            return
+        }
+        decisionHandler(.cancel)
+        if url.scheme == "reader-processor" {
+            if url.host == "authenticate", authProcess?.isRunning != true { reauthenticate() }
+        } else {
+            openInBrowser(url)
+        }
+    }
+
+    func webView(
+        _ webView: WKWebView, decidePolicyFor navigationResponse: WKNavigationResponse,
+        decisionHandler: @escaping (WKNavigationResponsePolicy) -> Void
+    ) {
+        decisionHandler(navigationResponse.canShowMIMEType ? .allow : .download)
+    }
+
+    func webView(
+        _ webView: WKWebView, navigationAction: WKNavigationAction, didBecome download: WKDownload
+    ) {
+        download.delegate = self
+    }
+
+    func webView(
+        _ webView: WKWebView, navigationResponse: WKNavigationResponse,
+        didBecome download: WKDownload
+    ) {
+        download.delegate = self
+    }
+
+    func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
+        showDashboard()
+    }
+
+    func webView(
+        _ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!,
+        withError error: Error
+    ) {
+        // A navigation this delegate cancelled ends up here too; only a first
+        // load that never arrived leaves the user with no window at all.
+        guard mainWindow?.isVisible == false, (error as NSError).code != 102 else { return }
+        alert("Couldn't open the dashboard", error.localizedDescription)
+        NSApp.terminate(nil)
+    }
+
+    func webViewWebContentProcessDidTerminate(_ webView: WKWebView) {
+        webView.reload()
+    }
+}
+
+extension LauncherApp: WKUIDelegate {
+    /// A link that asks for a new window goes to the default browser.
+    func webView(
+        _ webView: WKWebView, createWebViewWith configuration: WKWebViewConfiguration,
+        for navigationAction: WKNavigationAction, windowFeatures: WKWindowFeatures
+    ) -> WKWebView? {
+        if let url = navigationAction.request.url { openInBrowser(url) }
+        return nil
+    }
+
+    func webView(
+        _ webView: WKWebView, runJavaScriptAlertPanelWithMessage message: String,
+        initiatedByFrame frame: WKFrameInfo, completionHandler: @escaping () -> Void
+    ) {
+        let panel = NSAlert()
+        panel.messageText = message
+        panel.runModal()
+        completionHandler()
+    }
+
+    func webView(
+        _ webView: WKWebView, runJavaScriptConfirmPanelWithMessage message: String,
+        initiatedByFrame frame: WKFrameInfo, completionHandler: @escaping (Bool) -> Void
+    ) {
+        let panel = NSAlert()
+        panel.messageText = message
+        panel.addButton(withTitle: "OK")
+        panel.addButton(withTitle: "Cancel")
+        completionHandler(panel.runModal() == .alertFirstButtonReturn)
+    }
+}
+
+// MARK: - Downloads
+
+extension LauncherApp: WKDownloadDelegate {
+    /// Into Downloads under the name the page gave it, never over a file that
+    /// is already there.
+    func download(
+        _ download: WKDownload, decideDestinationUsing response: URLResponse,
+        suggestedFilename: String, completionHandler: @escaping (URL?) -> Void
+    ) {
+        let folder = FileManager.default.urls(for: .downloadsDirectory, in: .userDomainMask)[0]
+        var name = (suggestedFilename as NSString).lastPathComponent
+            .replacingOccurrences(of: ":", with: " ")
+        if name.isEmpty || name.hasPrefix(".") { name = "Reader Processor download" }
+        let stem = (name as NSString).deletingPathExtension
+        let ext = (name as NSString).pathExtension
+        var destination = folder.appendingPathComponent(name)
+        var copy = 1
+        while FileManager.default.fileExists(atPath: destination.path) {
+            destination = folder.appendingPathComponent(
+                ext.isEmpty ? "\(stem) (\(copy))" : "\(stem) (\(copy)).\(ext)")
+            copy += 1
+        }
+        downloads[ObjectIdentifier(download)] = destination
+        completionHandler(destination)
+    }
+
+    func downloadDidFinish(_ download: WKDownload) {
+        guard let file = downloads.removeValue(forKey: ObjectIdentifier(download)) else { return }
+        // What makes the Downloads stack in the Dock bounce, as it does for Safari.
+        DistributedNotificationCenter.default().post(
+            name: Notification.Name("com.apple.DownloadFileFinished"), object: file.path)
+    }
+
+    func download(_ download: WKDownload, didFailWithError error: Error, resumeData: Data?) {
+        downloads.removeValue(forKey: ObjectIdentifier(download))
+        alert("Couldn't save the download", error.localizedDescription)
+    }
+}
+
 let app = NSApplication.shared
 let delegate = LauncherApp()
 app.delegate = delegate
 app.setActivationPolicy(.regular)
+
+// AppKit quits cleanly on Cmd-Q, but a plain `kill` ends the process without
+// applicationWillTerminate, and the server it started would live on holding
+// the port. Turn those signals into an ordinary quit.
+let quitSignals = [SIGTERM, SIGINT].map { number -> DispatchSourceSignal in
+    signal(number, SIG_IGN)
+    let source = DispatchSource.makeSignalSource(signal: number, queue: .main)
+    source.setEventHandler { NSApp.terminate(nil) }
+    source.resume()
+    return source
+}
+
 app.run()
