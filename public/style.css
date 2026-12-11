@@ -347,8 +347,10 @@ dialog #modal-close { margin-top: .9rem; align-self: flex-start; }
   display: flex; align-items: center; gap: .5rem;
   margin: 0 0 .8rem; font-size: .86rem; color: var(--text-2);
 }
-#pod-roundups .switch { margin-bottom: .8rem; }
-#pod-roundups .switch-label { font-size: .86rem; color: var(--text-1); }
+#pod-roundups .switch, #pod-notes { margin-bottom: .8rem; }
+#pod-roundups .switch-label, #pod-notes .switch-label { font-size: .86rem; color: var(--text-1); }
+#pod-notes-status:empty { display: none; }
+#pod-notes-status { margin-top: .2rem; }
 .pod-styles { display: grid; gap: .4rem; margin-bottom: .9rem; }
 .pod-styles label {
   display: flex; gap: .6rem; align-items: baseline; padding: .55rem .7rem;

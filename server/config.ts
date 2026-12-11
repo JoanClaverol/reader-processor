@@ -33,12 +33,20 @@ export interface SiteLogin {
   loginUrl: string;
 }
 
+/** Where articles are saved as notes: the Llibreta's article-only entry. */
+export interface Llibreta {
+  url: string;
+  token: string;
+}
+
 export interface Config {
   kindleEmail: string;
   sourceLabel: string;
   sentLabel: string;
   daysBack: number;
   siteLogins: SiteLogin[];
+  /** Absent when no [llibreta] block is configured: nothing is saved as a note. */
+  llibreta: Llibreta | null;
 }
 
 const bareHost = (host: string) => host.trim().toLowerCase().replace(/^www\./, "");
@@ -77,6 +85,33 @@ export function parseSiteLogins(raw: unknown): SiteLogin[] {
   });
 }
 
+/**
+ * Read the [llibreta] block. The token is posted to this URL, so it must not
+ * travel in the clear: https anywhere, plain http only to this machine (the
+ * near end of an SSH tunnel). Errors never repeat the token.
+ */
+export function parseLlibreta(raw: unknown): Llibreta | null {
+  if (raw === undefined) return null;
+  if (typeof raw !== "object" || raw === null || Array.isArray(raw)) {
+    throw new Error("llibreta must be written as a [llibreta] block");
+  }
+  const e = raw as Record<string, unknown>;
+  const token = String(e.token ?? "").trim();
+  if (!token) throw new Error("llibreta: token is required");
+  let url: URL;
+  try {
+    url = new URL(String(e.url ?? ""));
+  } catch {
+    throw new Error("llibreta: url is not a valid URL");
+  }
+  const loopback = ["127.0.0.1", "localhost", "[::1]"].includes(url.hostname);
+  if (url.protocol !== "https:" && !(url.protocol === "http:" && loopback)) {
+    throw new Error("llibreta: url must be https, or http on 127.0.0.1 (an SSH tunnel)");
+  }
+  if (url.username || url.password) throw new Error("llibreta: url must not carry credentials");
+  return { url: url.href, token };
+}
+
 export function loadConfig(): Config {
   if (!existsSync(CONFIG_PATH)) {
     throw new Error(
@@ -98,8 +133,14 @@ export function loadConfig(): Config {
   } catch (e) {
     throw new Error(`${CONFIG_PATH}: ${(e as Error).message}`);
   }
-  if (siteLogins.length) {
-    // The file now holds passwords; make it owner-only, as the token already is.
+  let llibreta: Llibreta | null;
+  try {
+    llibreta = parseLlibreta(raw.llibreta);
+  } catch (e) {
+    throw new Error(`${CONFIG_PATH}: ${(e as Error).message}`);
+  }
+  if (siteLogins.length || llibreta) {
+    // The file now holds secrets; make it owner-only, as the token already is.
     try {
       chmodSync(CONFIG_PATH, 0o600);
     } catch {
@@ -112,5 +153,6 @@ export function loadConfig(): Config {
     sentLabel: String(raw.sent_label ?? "kindle-sent"),
     daysBack,
     siteLogins,
+    llibreta,
   };
 }

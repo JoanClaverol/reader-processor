@@ -11,7 +11,8 @@ import { textOf, wordCountOfText } from "./html";
 import { checkBounces } from "./bounces";
 import { buildEpub, type EpubSection } from "./epub";
 import { minutesFor, wordCountOf } from "./stats";
-import { buildDigest, podcastPrompts } from "./podcast";
+import { buildDigest, digestName, htmlToText, podcastPrompts } from "./podcast";
+import { drainOutbox, plainUrl } from "./llibreta";
 
 const app = express();
 app.disable("x-powered-by");
@@ -413,24 +414,21 @@ app.post("/api/send", async (req, res) => {
 // file to the phone's share sheet (or a download) itself.
 const MIN_ARTICLE_WORDS = 150;
 
-app.post("/api/podcast", async (req, res) => {
-  const items: unknown[] = Array.isArray(req.body?.items) ? req.body.items : [];
-  if (items.length === 0 || !isSendItems(items)) {
-    return res.status(400).json({ error: "each item needs a msg_id and kind body|link (links need a url)" });
-  }
-  let g: gmail.Gmail;
-  try {
-    g = gmail.gmailClient();
-  } catch (e) {
-    const authRequired = gmail.isAuthError(e);
-    return res.status(authRequired ? 401 : 503).json({
-      error: String((e as Error).message ?? e),
-      code: authRequired ? "gmail_auth_required" : "setup_required",
-    });
-  }
+interface PodcastPiece extends Resolved {
+  /** Title of the roundup newsletter this article was pulled in from. */
+  via?: string;
+}
+
+/**
+ * Everything a podcast is made of: the ticked items plus, for each roundup the
+ * user asked to expand, the articles it links. Failures go to `results`.
+ */
+async function gatherPodcast(
+  g: gmail.Gmail, items: SendItem[], expandIds: unknown[], results: SendResult[],
+): Promise<{ pieces: PodcastPiece[]; from: string[] }> {
   // A roundup the user asked to expand brings its article links along, right
   // after it. `pulled` remembers which items came in that way and from where.
-  const expand = new Set<unknown>(Array.isArray(req.body?.expand) ? req.body.expand : []);
+  const expand = new Set<unknown>(expandIds);
   const taken = new Set(items.filter((i) => i.kind === "link").map((i) => i.url));
   const pulled = new Map<SendItem, { via: string; title: string }>();
   const work: SendItem[] = [];
@@ -451,7 +449,6 @@ app.post("/api/podcast", async (req, res) => {
     }
   }
 
-  const results: SendResult[] = [];
   const loaded = await resolveItems(g, work, (item, shown, detail) =>
     results.push({ title: pulled.get(item)?.title ?? shown, ok: false, detail }), 4);
   // A link nobody ticked has to earn its place: "manage your subscription" and
@@ -461,9 +458,6 @@ app.post("/api/podcast", async (req, res) => {
     results.push({ title: r.section.title, ok: false, detail: "too short to be an article" });
     return false;
   });
-  if (resolved.length === 0) {
-    return res.status(502).json({ error: "none of the selected items could be loaded", results });
-  }
   // The digest is named after the newsletters its pieces came out of. Each of
   // these messages was just read to resolve its item, so this is the cache.
   const from: string[] = [];
@@ -474,14 +468,56 @@ app.post("/api/podcast", async (req, res) => {
       /* it goes by the date alone */
     }
   }
-  const digest = buildDigest(resolved.map((r) => ({
+  return { pieces: resolved.map((r) => ({ ...r, via: pulled.get(r.item)?.via })), from };
+}
+
+/** The podcast request both endpoints take, or the error to answer with. */
+function podcastRequest(
+  req: express.Request, res: express.Response,
+): { g: gmail.Gmail; items: SendItem[]; expand: unknown[] } | null {
+  const items: unknown[] = Array.isArray(req.body?.items) ? req.body.items : [];
+  if (items.length === 0 || !isSendItems(items)) {
+    res.status(400).json({ error: "each item needs a msg_id and kind body|link (links need a url)" });
+    return null;
+  }
+  try {
+    const expand = Array.isArray(req.body?.expand) ? req.body.expand : [];
+    return { g: gmail.gmailClient(), items, expand };
+  } catch (e) {
+    const authRequired = gmail.isAuthError(e);
+    res.status(authRequired ? 401 : 503).json({
+      error: String((e as Error).message ?? e),
+      code: authRequired ? "gmail_auth_required" : "setup_required",
+    });
+    return null;
+  }
+}
+
+/** The [llibreta] block, or null when there is none or the config can't be read. */
+function llibretaConfig(): Config["llibreta"] {
+  try {
+    return loadConfig().llibreta;
+  } catch {
+    return null;
+  }
+}
+
+app.post("/api/podcast", async (req, res) => {
+  const asked = podcastRequest(req, res);
+  if (!asked) return;
+  const results: SendResult[] = [];
+  const { pieces, from } = await gatherPodcast(asked.g, asked.items, asked.expand, results);
+  if (pieces.length === 0) {
+    return res.status(502).json({ error: "none of the selected items could be loaded", results });
+  }
+  const digest = buildDigest(pieces.map((r) => ({
     title: r.section.title,
     html: r.section.html,
     source: r.author,
     sourceUrl: r.section.sourceUrl,
-    via: pulled.get(r.item)?.via,
+    via: r.via,
   })), from);
-  for (const r of resolved) {
+  for (const r of pieces) {
     results.push({ title: r.section.title, ok: true, detail: "" });
     // The log is bookkeeping: a failed write must not cost the user the file.
     try {
@@ -499,15 +535,67 @@ app.post("/api/podcast", async (req, res) => {
     pdf_base64: digest.pdf.toString("base64"),
     text: digest.text,
     words: digest.words,
-    pieces: resolved.length,
-    prompts: podcastPrompts(resolved.length),
+    pieces: pieces.length,
+    prompts: podcastPrompts(pieces.length),
+    notes_enabled: llibretaConfig() !== null,
     results,
   });
 });
 
-app.get("/api/log", (_req, res) => {
-  res.json({ entries: store.recentLog() });
+// The same pieces, kept as notes in the Llibreta so they can be asked about
+// later. Its own request, made once the podcast has actually left the
+// dashboard: preparing runs again at every switch of the dialog, and a digest
+// that was only looked at is not something the user listened to. The pieces
+// are gathered again rather than remembered from the prepare, which costs
+// nothing (they are cached) and survives a restart in between.
+app.post("/api/podcast/notes", async (req, res) => {
+  const llibreta = llibretaConfig();
+  if (!llibreta) return res.status(409).json({ error: "no [llibreta] block in config.toml" });
+  const asked = podcastRequest(req, res);
+  if (!asked) return;
+  const { pieces, from } = await gatherPodcast(asked.g, asked.items, asked.expand, []);
+  if (pieces.length === 0) {
+    return res.status(502).json({ error: "none of the selected items could be loaded" });
+  }
+  const day = new Date().toLocaleDateString("en-US", { month: "short", day: "numeric" });
+  const collection = digestName(from, day).title;
+  let queued = 0;
+  for (const r of pieces) {
+    const found = r.section.sourceUrl ?? r.item.url ?? null;
+    const url = found ? plainUrl(found) : null;
+    const text = htmlToText(r.section.html);
+    if (!text) continue;
+    const added = store.enqueueNote({
+      // A whole newsletter has no address of its own; its Gmail id stands in.
+      externalId: r.item.kind === "link" && url ? url : `gmail:${r.item.msg_id}`,
+      messageId: r.item.msg_id,
+      kind: r.item.kind,
+      url: r.item.kind === "link" ? url : null,
+      title: r.section.title,
+      source: r.author,
+      via: r.via ?? null,
+      channel: "podcast",
+      collection,
+      text,
+    });
+    if (added) queued++;
+  }
+  void drainOutbox(llibreta).catch(() => {});
+  res.json({ queued, already: pieces.length - queued });
 });
+
+app.get("/api/log", (_req, res) => {
+  res.json({ entries: store.recentLog(), notes: store.outboxSummary() });
+});
+
+// Notes that could not be delivered wait in the outbox; look in on it every
+// minute. Each note carries its own next-try time, so this is cheap when idle.
+const notesPoll = () => {
+  const llibreta = llibretaConfig();
+  if (llibreta) void drainOutbox(llibreta).catch(() => {});
+};
+setTimeout(notesPoll, 8_000);
+setInterval(notesPoll, 60_000);
 
 // Bounces arrive minutes after a send; the background poll keeps the log
 // honest so /api/log stays a plain local read (never blocks on Gmail).

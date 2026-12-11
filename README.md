@@ -108,6 +108,24 @@ Preparing and sharing are two taps because Safari only opens the share sheet
 straight after a tap, and fetching articles takes longer than that. Nothing is
 stored: the PDF is built on request and only the log remembers the export.
 
+#### Notes in your Llibreta
+
+With a `[llibreta]` block in `config.toml` (see
+[`config.toml.example`](config.toml.example)) the dialog gains a switch, **Keep
+these articles as notes in Llibreta**, on by default. Once the podcast leaves
+the dashboard (shared, opened in NotebookLM, downloaded or copied as text),
+every piece in the PDF is saved as a note of its own: the full text, its source
+and address, and the podcast it went into. The Llibreta titles, tags and
+indexes it like any other capture, so what you listened to can be searched and
+asked about later.
+
+- Saving happens behind the podcast, never in its way: the pieces wait in a
+  queue and go one at a time. If the Llibreta can't be reached they are tried
+  again (after a minute, then at longer intervals) for up to a week.
+- An article is saved once. A later podcast that includes it again skips it.
+- The log shows 📓 for each note saved, and how many are still waiting and why.
+- The queue holds an article's text only until the Llibreta has taken it.
+
 ### macOS app
 
 Build and install the native dashboard in `~/Applications`:
@@ -184,8 +202,11 @@ frontend (`frontend/`), built together by `pnpm run build` (which
 - `server/epub.ts` — EPUB builder (JSZip, book CSS, embedded images).
 - `server/podcast.ts` — podcast export: HTML to plain text, a dependency-free
   text PDF, and the Audio Overview prompts.
+- `server/llibreta.ts` — saves a podcast's articles as notes in the Llibreta:
+  the request to its article-only entry and the sender that works through the
+  queue.
 - `server/store.ts` — SQLite (better-sqlite3): message cache + fetched-article
-  cache + send log.
+  cache + send log + the queue of notes on their way to the Llibreta.
 - `frontend/main.ts` — the dashboard UI, compiled to `public/main.js`.
 - `bin/reader-process.js` — the CLI launcher (`reader-process`,
   `reader-process auth`).

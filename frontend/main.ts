@@ -693,6 +693,10 @@ interface PodcastDigest {
   file: File;
   text: string;
   prompts: Record<PodcastStyle, Record<PodcastFocus, string>>;
+  /** The request that produced it, to ask for the same pieces as notes. */
+  request: string;
+  /** Set once its pieces have been handed over as notes. */
+  noted: boolean;
 }
 
 // Senders whose links the podcast pulls in. A roundup like TLDR is one line
@@ -737,6 +741,9 @@ function openPodcastDialog(items: SelItem[]): void {
 
   modalContent.innerHTML = `<h3>🎧 Podcast</h3>
     <div id="pod-roundups"></div>
+    <label id="pod-notes" class="switch hidden"><input type="checkbox" id="pod-notes-cb">
+      <span class="switch-track" aria-hidden="true"></span>
+      <span class="switch-label">Keep these articles as notes in Llibreta</span></label>
     <p id="pod-status"><span class="spinner"></span><span id="pod-status-text"></span></p>
     <div class="pod-styles" role="radiogroup" aria-label="Podcast style">
       <label><input type="radio" name="pod-style" value="debate">
@@ -760,6 +767,7 @@ function openPodcastDialog(items: SelItem[]): void {
       <button id="pod-copy-text" class="ghost" disabled>Copy text</button>
     </div>
     <p id="pod-note" class="pod-note" aria-live="polite"></p>
+    <p id="pod-notes-status" class="pod-note" aria-live="polite"></p>
     <p class="pod-hint">In NotebookLM: <span id="pod-desktop-hint" class="hidden">Create new → drop
       the PDF from Downloads → </span>Studio → ✏️ beside Audio Overview → paste the prompt →
       Generate. Before generating, pick <span id="pod-format-hint"></span> there.</p>
@@ -770,6 +778,13 @@ function openPodcastDialog(items: SelItem[]): void {
   const statusText = $("pod-status-text");
   const spinner = statusEl.querySelector(".spinner") as HTMLElement;
   const noteEl = $("pod-note");
+  const notesEl = $("pod-notes");
+  const notesCb = $<HTMLInputElement>("pod-notes-cb");
+  const notesStatus = $("pod-notes-status");
+  notesCb.checked = localStorage.getItem("podcastNotes") !== "off";
+  notesCb.addEventListener("change", () => {
+    localStorage.setItem("podcastNotes", notesCb.checked ? "on" : "off");
+  });
   const formatHint = $("pod-format-hint");
   const focusEl = $("pod-focus");
   const failsEl = $("pod-fails");
@@ -828,6 +843,7 @@ function openPodcastDialog(items: SelItem[]): void {
     focusEl.classList.add("hidden");
     failsEl.innerHTML = "";
     note("");
+    notesStatus.textContent = "";
     spinner.classList.remove("hidden");
     statusText.textContent = expand.length
       ? "Preparing — fetching the linked articles can take a minute…"
@@ -835,14 +851,15 @@ function openPodcastDialog(items: SelItem[]): void {
 
     let data: Record<string, any>;
     let ok: boolean;
+    const request = JSON.stringify({
+      items: items.map(({ kind, msg_id, url }) => ({ kind, msg_id, url })),
+      expand,
+    });
     try {
       const resp = await fetch("/api/podcast", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          items: items.map(({ kind, msg_id, url }) => ({ kind, msg_id, url })),
-          expand,
-        }),
+        body: request,
       });
       ok = resp.ok;
       data = await readJson(resp);
@@ -872,7 +889,11 @@ function openPodcastDialog(items: SelItem[]): void {
       file: new File([bytes], data.filename, { type: "application/pdf" }),
       text: data.text,
       prompts: data.prompts,
+      request,
+      noted: false,
     };
+    // Only where the server has a Llibreta to save to.
+    notesEl.classList.toggle("hidden", !data.notes_enabled);
     const pieces = Number(data.pieces);
     statusText.textContent =
       `Ready: ${pieces} piece${pieces === 1 ? "" : "s"}, ${Number(data.words).toLocaleString()} words` +
@@ -918,8 +939,41 @@ function openPodcastDialog(items: SelItem[]): void {
     if (active) renderItems(active);
   };
 
+  // Once the podcast has left the dashboard (shared, downloaded or copied), its
+  // pieces are kept as notes. Not at prepare time, which runs at every switch,
+  // and once per digest however many of the buttons are used. The server only
+  // queues them, so this answers at once; the log shows how each one fared.
+  const saveNotes = async (made: PodcastDigest): Promise<void> => {
+    if (made.noted || notesEl.classList.contains("hidden") || !notesCb.checked) return;
+    made.noted = true;
+    let line: string;
+    let failed = false;
+    try {
+      const resp = await fetch("/api/podcast/notes", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: made.request,
+      });
+      const data = await readJson(resp);
+      if (!resp.ok) throw new Error(String(data.error ?? "server error"));
+      const queued = Number(data.queued);
+      line = queued === 0
+        ? "Already in Llibreta — nothing new to save."
+        : `${queued} article${queued === 1 ? "" : "s"} on the way to Llibreta` +
+          (Number(data.already) ? ` (${data.already} already there)` : "") + ".";
+    } catch (e) {
+      made.noted = false; // another button can try again
+      failed = true;
+      line = `Couldn't queue the notes for Llibreta: ${String((e as Error).message ?? e)}`;
+    }
+    if (digest !== made || !notesStatus.isConnected) return;
+    notesStatus.textContent = line;
+    notesStatus.classList.toggle("fail", failed);
+  };
+
   shareBtn.addEventListener("click", async () => {
     if (!digest) return;
+    const made = digest;
     const { file, prompts } = digest;
     // Clipboard first, share second, both inside this one tap.
     const copied = await copyText(prompts[style][focus]);
@@ -935,6 +989,7 @@ function openPodcastDialog(items: SelItem[]): void {
       ? "Shared. The prompt is on your clipboard — paste it in NotebookLM."
       : "Shared. Now tap Copy prompt and paste it in NotebookLM.");
     clearSelection();
+    void saveNotes(made);
   });
 
   // The computer's version of sharing. Everything starts inside the click and
@@ -942,6 +997,7 @@ function openPodcastDialog(items: SelItem[]): void {
   // focus, and a tab opened after an await is a blocked pop-up.
   openBtn.addEventListener("click", async () => {
     if (!digest) return;
+    const made = digest;
     const copying = copyText(digest.prompts[style][focus]);
     downloadPdf(digest.file);
     const tab = window.open("https://notebooklm.google.com/", "_blank");
@@ -955,12 +1011,14 @@ function openPodcastDialog(items: SelItem[]): void {
       !tab || !copied,
     );
     clearSelection();
+    void saveNotes(made);
   });
 
   downloadBtn.addEventListener("click", () => {
     if (!digest) return;
     downloadPdf(digest.file);
     note("Downloaded. Add it to a notebook as a source, then copy the prompt.");
+    void saveNotes(digest);
   });
 
   copyPromptBtn.addEventListener("click", async () => {
@@ -972,8 +1030,11 @@ function openPodcastDialog(items: SelItem[]): void {
   // The fallback when the app won't take the PDF: "Copied text" is a source type.
   copyTextBtn.addEventListener("click", async () => {
     if (!digest) return;
-    if (await copyText(digest.text)) note("Text copied — add it in NotebookLM as Copied text.");
-    else note("Couldn't reach the clipboard.", true);
+    const made = digest;
+    if (await copyText(made.text)) {
+      note("Text copied — add it in NotebookLM as Copied text.");
+      void saveNotes(made);
+    } else note("Couldn't reach the clipboard.", true);
   });
 
   closeGuard = null;
@@ -1144,12 +1205,21 @@ $("log-btn").addEventListener("click", async () => {
   }
   interface LogEntry { created_at: string; kind: string; title: string; status: string; detail: string }
   const mark = (status: string): [string, string] =>
-    status === "sent" ? ["ok", "✓"] : status === "podcast" ? ["ok", "🎧"] : ["fail", "✗"];
+    status === "sent" ? ["ok", "✓"]
+    : status === "podcast" ? ["ok", "🎧"]
+    : status === "note" ? ["ok", "📓"]
+    : ["fail", "✗"];
+  // Notes still on their way to Llibreta, and why if the last try failed.
+  const notes = (data.notes ?? { waiting: 0, lastError: null }) as
+    { waiting: number; lastError: string | null };
+  const waiting = notes.waiting === 0 ? "" :
+    `<p class="${notes.lastError ? "fail" : ""}">📓 ${notes.waiting} note${notes.waiting === 1 ? "" : "s"} ` +
+    `waiting to reach Llibreta${notes.lastError ? ` — last try: ${escapeHtml(notes.lastError)}` : ""}</p>`;
   const rows = (data.entries as LogEntry[]).map((e) => `
     <tr><td class="${mark(e.status)[0]}">${mark(e.status)[1]}</td>
     <td>${localDateTime(parseUtc(e.created_at))}</td><td>${escapeHtml(e.kind)}</td>
     <td>${escapeHtml(e.title)}${e.detail ? `<br><small>${escapeHtml(e.detail)}</small>` : ""}</td></tr>`);
-  modalContent.innerHTML = `<h3>Send log</h3><table>${rows.join("") || "<tr><td>Nothing sent yet.</td></tr>"}</table>`;
+  modalContent.innerHTML = `<h3>Send log</h3>${waiting}<table>${rows.join("") || "<tr><td>Nothing sent yet.</td></tr>"}</table>`;
   closeGuard = null; // this content replaced whatever the guard was protecting
   modal.showModal();
 });

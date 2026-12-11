@@ -23,3 +23,14 @@ days_back = 14
 # username = "you@example.com"
 # password = "..."
 # login_url = "https://example.com/wp-login.php"   # optional; this is the default
+
+# Optional: keep what goes into a podcast as notes in your Llibreta
+# (segon-cervell), so you can ask about it later. `url` is the Llibreta's
+# article-only entry and `token` its own token, which can save articles and
+# nothing else. Plain http is accepted only on 127.0.0.1, the near end of an
+# SSH tunnel; anywhere else it must be https. Without this block the podcast
+# dialog shows no Llibreta switch and nothing is saved.
+#
+# [llibreta]
+# url = "http://127.0.0.1:8449/ingest/article"
+# token = "..."
