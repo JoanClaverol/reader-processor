@@ -82,8 +82,7 @@ happened and why it matters).
 - **Computer**: click **Open NotebookLM**. That saves the PDF to Downloads,
   copies the prompt and opens notebooklm.google.com in a new tab. There: Create
   new → drop the PDF in → Studio → ✏️ beside Audio Overview → paste → Generate.
-  The macOS app runs in its own Chrome profile, so the first time that tab asks
-  you to sign in to Google; it remembers afterwards. **Download PDF** and
+  In the macOS app the tab opens in your default browser. **Download PDF** and
   **Copy prompt** do the two halves separately.
 - If the app won't take the PDF, **Copy text** and add it as a *Copied text*
   source instead.
@@ -109,10 +108,13 @@ pnpm run build:macos
 ```
 
 Open **Reader Processor** from Spotlight, the Dock, or Finder. It starts the
-local server and opens the dashboard in a dedicated Google Chrome app window.
-The launcher uses a separate Chrome profile so quitting that window with Cmd-Q
-also stops the server and the launcher. The build records the current checkout
-path in the app bundle, so rebuild the app after moving the repository.
+local server and shows the dashboard in a window of its own (WebKit, the engine
+Safari uses), so there is one icon in the Dock and no browser to install.
+Quitting the app or closing the window stops the server. Links that leave the
+dashboard, NotebookLM included, open in your default browser, and downloads go
+to `~/Downloads` (macOS asks once for access to that folder). The build records
+the current checkout path in the app bundle, so rebuild the app after moving
+the repository.
 
 The UI is three columns: newsletters, the selected newsletter's items, and a
 preview of the selected content. Click a newsletter to preview its body; click
