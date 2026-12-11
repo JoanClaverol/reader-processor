@@ -79,7 +79,12 @@ happened and why it matters).
 - **iPhone**: once it says *Ready*, tap **Share to NotebookLM**. That copies the
   prompt and opens the share sheet; pick the Gemini Notebook app and a notebook.
   Then, in the app: Studio → ✏️ beside Audio Overview → paste → Generate.
-- **Mac**: **Download PDF**, add it to a notebook as a source, **Copy prompt**.
+- **Computer**: click **Open NotebookLM**. That saves the PDF to Downloads,
+  copies the prompt and opens notebooklm.google.com in a new tab. There: Create
+  new → drop the PDF in → Studio → ✏️ beside Audio Overview → paste → Generate.
+  The macOS app runs in its own Chrome profile, so the first time that tab asks
+  you to sign in to Google; it remembers afterwards. **Download PDF** and
+  **Copy prompt** do the two halves separately.
 - If the app won't take the PDF, **Copy text** and add it as a *Copied text*
   source instead.
 
