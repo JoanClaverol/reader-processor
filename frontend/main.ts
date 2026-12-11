@@ -953,6 +953,9 @@ function openPodcastDialog(items: SelItem[]): void {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: made.request,
+        // On a phone the share sheet hands over to another app and Safari may
+        // be suspended at once; the request must still reach the server.
+        keepalive: true,
       });
       const data = await readJson(resp);
       if (!resp.ok) throw new Error(String(data.error ?? "server error"));
