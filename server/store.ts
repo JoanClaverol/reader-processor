@@ -155,6 +155,22 @@ export function recordSent(
     .run(messageId, kind, url, title, status, detail, filename, now());
 }
 
+/**
+ * Log a podcast export once: the dialog prepares the digest again whenever a
+ * switch in it changes, and each of those runs would otherwise add its rows.
+ */
+export function recordPodcast(
+  messageId: string, kind: string, url: string | null, title: string, detail: string,
+): void {
+  const since = new Date(Date.now() - 3_600_000).toISOString().slice(0, 19);
+  const seen = conn()
+    .prepare(
+      "SELECT 1 FROM sent WHERE status='podcast' AND message_id=? AND kind=? AND url IS ? AND created_at >= ?",
+    )
+    .get(messageId, kind, url, since);
+  if (!seen) recordSent(messageId, kind, url, title, "podcast", detail);
+}
+
 export interface SentRow {
   id: number;
   title: string | null;

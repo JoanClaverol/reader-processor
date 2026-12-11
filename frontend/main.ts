@@ -26,6 +26,7 @@ const previewTitle = $("preview-title");
 const sendThisBtn = $<HTMLButtonElement>("send-this");
 const sendBtn = $<HTMLButtonElement>("send-btn");
 const sendCount = $("send-count");
+const podcastBtn = $<HTMLButtonElement>("podcast-btn");
 const modal = $<HTMLDialogElement>("modal");
 const modalContent = $("modal-content");
 
@@ -101,6 +102,7 @@ const localDateTime = (d: Date) =>
 function updateSendBtn(): void {
   sendCount.textContent = String(selected.size);
   sendBtn.disabled = selected.size === 0;
+  podcastBtn.disabled = selected.size === 0;
 }
 
 // ---------- email list (left column) ----------
@@ -673,6 +675,265 @@ function showResults(results: SendResult[]): void {
   modal.showModal();
 }
 
+// ---------- podcast ----------
+// The selection becomes one PDF for NotebookLM. Preparing and sharing are two
+// taps on purpose: Safari only opens the share sheet while the tap that asked
+// for it is still fresh, and fetching the articles outlasts that — a single
+// "prepare and share" button fails with NotAllowedError on a slow article.
+
+type PodcastStyle = "debate" | "brief";
+type PodcastFocus = "key" | "all";
+interface PodcastDigest {
+  file: File;
+  text: string;
+  prompts: Record<PodcastStyle, Record<PodcastFocus, string>>;
+}
+
+// Senders whose links the podcast pulls in. A roundup like TLDR is one line
+// per story with the story itself behind the link; an essay's links are just
+// its references. Only the user knows which is which, so it is remembered.
+const roundupSenders = new Set<string>(
+  JSON.parse(localStorage.getItem("podcastRoundups") ?? "[]") as string[],
+);
+
+let podcastToken = 0;
+
+async function copyText(text: string): Promise<boolean> {
+  try {
+    await navigator.clipboard.writeText(text);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function openPodcastDialog(items: SelItem[]): void {
+  if (items.length === 0) return;
+  const token = ++podcastToken;
+  let style: PodcastStyle = localStorage.getItem("podcastStyle") === "brief" ? "brief" : "debate";
+  let focus: PodcastFocus = localStorage.getItem("podcastFocus") === "all" ? "all" : "key";
+  let digest: PodcastDigest | null = null;
+  // Whole newsletters in the selection that link somewhere.
+  const linking = items
+    .filter((i) => i.kind === "body")
+    .map((i) => newsletters.find((n) => n.id === i.msg_id))
+    .filter((n): n is Newsletter => !!n && n.links.some((l) => !l.junk));
+
+  modalContent.innerHTML = `<h3>🎧 Podcast</h3>
+    <div id="pod-roundups"></div>
+    <p id="pod-status"><span class="spinner"></span><span id="pod-status-text"></span></p>
+    <div class="pod-styles" role="radiogroup" aria-label="Podcast style">
+      <label><input type="radio" name="pod-style" value="debate">
+        <span><strong>Debate</strong><small>Two hosts analyse the pieces and argue about them</small></span></label>
+      <label><input type="radio" name="pod-style" value="brief">
+        <span><strong>Brief</strong><small>What happened and why it matters, nothing else</small></span></label>
+    </div>
+    <div id="pod-focus" class="pod-styles hidden" role="radiogroup" aria-label="Coverage">
+      <label><input type="radio" name="pod-focus" value="key">
+        <span><strong>Key stories</strong><small>Deep on the 4–5 that matter most, one line for the rest</small></span></label>
+      <label><input type="radio" name="pod-focus" value="all">
+        <span><strong>Every story</strong><small>Each one gets its turn</small></span></label>
+    </div>
+    <div class="pod-actions">
+      <button id="pod-share" disabled>Share to NotebookLM</button>
+      <button id="pod-download" class="ghost" disabled>Download PDF</button>
+      <button id="pod-copy-prompt" class="ghost" disabled>Copy prompt</button>
+      <button id="pod-copy-text" class="ghost" disabled>Copy text</button>
+    </div>
+    <p id="pod-note" class="pod-note" aria-live="polite"></p>
+    <p class="pod-hint">In NotebookLM: Studio → ✏️ beside Audio Overview → paste the prompt →
+      Generate.<span id="pod-brief-hint"> For a brief, also pick the Shorter length.</span></p>
+    <ul id="pod-fails" class="toast-fails"></ul>`;
+
+  // Resolved once: after an await these ids may belong to another dialog.
+  const statusEl = $("pod-status");
+  const statusText = $("pod-status-text");
+  const spinner = statusEl.querySelector(".spinner") as HTMLElement;
+  const noteEl = $("pod-note");
+  const briefHint = $("pod-brief-hint");
+  const focusEl = $("pod-focus");
+  const failsEl = $("pod-fails");
+  const shareBtn = $<HTMLButtonElement>("pod-share");
+  const downloadBtn = $<HTMLButtonElement>("pod-download");
+  const copyPromptBtn = $<HTMLButtonElement>("pod-copy-prompt");
+  const copyTextBtn = $<HTMLButtonElement>("pod-copy-text");
+  const buttons = [shareBtn, downloadBtn, copyPromptBtn, copyTextBtn];
+  const radios = (name: string) =>
+    [...modalContent.querySelectorAll<HTMLInputElement>(`input[name="${name}"]`)];
+
+  const note = (text: string, failed = false): void => {
+    noteEl.textContent = text;
+    noteEl.classList.toggle("fail", failed);
+  };
+  const showChoices = (): void => {
+    for (const r of radios("pod-style")) r.checked = r.value === style;
+    for (const r of radios("pod-focus")) r.checked = r.value === focus;
+    briefHint.classList.toggle("hidden", style !== "brief");
+  };
+  for (const r of radios("pod-style")) {
+    r.addEventListener("change", () => {
+      style = r.value as PodcastStyle;
+      localStorage.setItem("podcastStyle", style);
+      showChoices();
+    });
+  }
+  for (const r of radios("pod-focus")) {
+    r.addEventListener("change", () => {
+      focus = r.value as PodcastFocus;
+      localStorage.setItem("podcastFocus", focus);
+      showChoices();
+    });
+  }
+  showChoices();
+
+  let run = 0;
+  const prepare = async (): Promise<void> => {
+    const mine = ++run;
+    const expand = linking.filter((n) => roundupSenders.has(n.sender_display)).map((n) => n.id);
+    digest = null;
+    for (const b of buttons) b.disabled = true;
+    focusEl.classList.add("hidden");
+    failsEl.innerHTML = "";
+    note("");
+    spinner.classList.remove("hidden");
+    statusText.textContent = expand.length
+      ? "Preparing — fetching the linked articles can take a minute…"
+      : `Preparing ${items.length} item${items.length === 1 ? "" : "s"}…`;
+
+    let data: Record<string, any>;
+    let ok: boolean;
+    try {
+      const resp = await fetch("/api/podcast", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          items: items.map(({ kind, msg_id, url }) => ({ kind, msg_id, url })),
+          expand,
+        }),
+      });
+      ok = resp.ok;
+      data = await readJson(resp);
+    } catch (e) {
+      ok = false;
+      data = { error: String((e as Error).message ?? e) };
+    }
+    // A newer run, or another dialog, took the modal over while this one loaded.
+    if (token !== podcastToken || mine !== run || !statusEl.isConnected) return;
+
+    spinner.classList.add("hidden");
+    const fails = ((data.results ?? []) as SendResult[]).filter((r) => !r.ok);
+    for (const f of fails) {
+      const li = document.createElement("li");
+      // The advice after the dash ("open it in your browser, then…") is for
+      // an article being previewed; here the reason alone is enough.
+      li.textContent = `${f.title} — ${f.detail.split(" — ")[0]}`;
+      failsEl.appendChild(li);
+    }
+    if (!ok || typeof data.pdf_base64 !== "string") {
+      statusText.textContent = `⚠️ Couldn't prepare the podcast: ${data.error ?? "server error"}`;
+      return;
+    }
+
+    const bytes = Uint8Array.from(atob(data.pdf_base64), (c) => c.charCodeAt(0));
+    digest = {
+      file: new File([bytes], data.filename, { type: "application/pdf" }),
+      text: data.text,
+      prompts: data.prompts,
+    };
+    const pieces = Number(data.pieces);
+    statusText.textContent =
+      `Ready: ${pieces} piece${pieces === 1 ? "" : "s"}, ${Number(data.words).toLocaleString()} words` +
+      (fails.length ? ` · ${fails.length} left out` : "");
+    // With a handful of pieces there is nothing to choose between.
+    focusEl.classList.toggle("hidden", pieces <= 3);
+
+    const canShare =
+      typeof navigator.share === "function" && !!navigator.canShare?.({ files: [digest.file] });
+    shareBtn.classList.toggle("hidden", !canShare);
+    downloadBtn.classList.toggle("ghost", canShare);
+    for (const b of buttons) b.disabled = false;
+  };
+
+  const roundupsEl = $("pod-roundups");
+  for (const nl of linking) {
+    const label = document.createElement("label");
+    label.className = "switch";
+    const cb = document.createElement("input");
+    cb.type = "checkbox";
+    cb.checked = roundupSenders.has(nl.sender_display);
+    const track = document.createElement("span");
+    track.className = "switch-track";
+    track.setAttribute("aria-hidden", "true");
+    const text = document.createElement("span");
+    text.className = "switch-label";
+    text.textContent = `Include the articles ${nl.sender_display} links to`;
+    label.append(cb, track, text);
+    cb.addEventListener("change", () => {
+      if (cb.checked) roundupSenders.add(nl.sender_display);
+      else roundupSenders.delete(nl.sender_display);
+      localStorage.setItem("podcastRoundups", JSON.stringify([...roundupSenders]));
+      // Two issues of one newsletter in the selection share the setting.
+      roundupsEl.querySelectorAll<HTMLInputElement>("input").forEach((other, i) => {
+        other.checked = roundupSenders.has(linking[i].sender_display);
+      });
+      void prepare();
+    });
+    roundupsEl.appendChild(label);
+  }
+
+  shareBtn.addEventListener("click", async () => {
+    if (!digest) return;
+    const { file, prompts } = digest;
+    // Clipboard first, share second, both inside this one tap.
+    const copied = await copyText(prompts[style][focus]);
+    try {
+      await navigator.share({ files: [file] });
+    } catch (e) {
+      if ((e as Error).name !== "AbortError") {
+        note(`Sharing failed (${(e as Error).message}) — use Download PDF instead.`, true);
+      }
+      return;
+    }
+    note(copied
+      ? "Shared. The prompt is on your clipboard — paste it in NotebookLM."
+      : "Shared. Now tap Copy prompt and paste it in NotebookLM.");
+    for (const item of items) selected.delete(selKey(item.kind, item.msg_id, item.url));
+    updateSendBtn();
+    const active = newsletters.find((n) => n.id === activeId);
+    if (active) renderItems(active);
+  });
+
+  downloadBtn.addEventListener("click", () => {
+    if (!digest) return;
+    const url = URL.createObjectURL(digest.file);
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = digest.file.name;
+    a.click();
+    setTimeout(() => URL.revokeObjectURL(url), 10_000);
+    note("Downloaded. Add it to a notebook as a source, then copy the prompt.");
+  });
+
+  copyPromptBtn.addEventListener("click", async () => {
+    if (!digest) return;
+    if (await copyText(digest.prompts[style][focus])) note("Prompt copied.");
+    else note("Couldn't reach the clipboard.", true);
+  });
+
+  // The fallback when the app won't take the PDF: "Copied text" is a source type.
+  copyTextBtn.addEventListener("click", async () => {
+    if (!digest) return;
+    if (await copyText(digest.text)) note("Text copied — add it in NotebookLM as Copied text.");
+    else note("Couldn't reach the clipboard.", true);
+  });
+
+  closeGuard = null;
+  modal.showModal();
+  void prepare();
+}
+
+podcastBtn.addEventListener("click", () => openPodcastDialog([...selected.values()]));
+
 // ---------- keyboard triage ----------
 
 function refreshKbdFocus(): void {
@@ -741,6 +1002,11 @@ document.addEventListener("keydown", (e) => {
       e.preventDefault();
       if (selected.size > 0) sendItems([...selected.values()]);
       else if (currentPreview) sendItems([currentPreview]);
+      break;
+    }
+    case "p": case "P": {
+      e.preventDefault();
+      openPodcastDialog([...selected.values()]);
       break;
     }
     case "d": case "D": {
@@ -828,8 +1094,10 @@ $("log-btn").addEventListener("click", async () => {
     return;
   }
   interface LogEntry { created_at: string; kind: string; title: string; status: string; detail: string }
+  const mark = (status: string): [string, string] =>
+    status === "sent" ? ["ok", "✓"] : status === "podcast" ? ["ok", "🎧"] : ["fail", "✗"];
   const rows = (data.entries as LogEntry[]).map((e) => `
-    <tr><td class="${e.status === "sent" ? "ok" : "fail"}">${e.status === "sent" ? "✓" : "✗"}</td>
+    <tr><td class="${mark(e.status)[0]}">${mark(e.status)[1]}</td>
     <td>${localDateTime(parseUtc(e.created_at))}</td><td>${escapeHtml(e.kind)}</td>
     <td>${escapeHtml(e.title)}${e.detail ? `<br><small>${escapeHtml(e.detail)}</small>` : ""}</td></tr>`);
   modalContent.innerHTML = `<h3>Send log</h3><table>${rows.join("") || "<tr><td>Nothing sent yet.</td></tr>"}</table>`;

@@ -342,6 +342,31 @@ dialog #modal-close { margin-top: .9rem; align-self: flex-start; }
 }
 #paste-error { font-size: .8rem; margin-right: auto; }
 
+/* ---------- podcast dialog ---------- */
+#pod-status {
+  display: flex; align-items: center; gap: .5rem;
+  margin: 0 0 .8rem; font-size: .86rem; color: var(--text-2);
+}
+#pod-roundups .switch { margin-bottom: .8rem; }
+#pod-roundups .switch-label { font-size: .86rem; color: var(--text-1); }
+.pod-styles { display: grid; gap: .4rem; margin-bottom: .9rem; }
+.pod-styles label {
+  display: flex; gap: .6rem; align-items: baseline; padding: .55rem .7rem;
+  border: 1px solid var(--border-strong); border-radius: var(--r-md);
+  font-size: .86rem; cursor: pointer;
+}
+.pod-styles label:has(input:checked) { border-color: var(--accent); background: var(--accent-soft); }
+.pod-styles small { display: block; color: var(--text-3); }
+.pod-actions { display: flex; flex-wrap: wrap; gap: .5rem; }
+.pod-note { min-height: 1.2em; margin: .7rem 0 0; font-size: .82rem; color: var(--ok); }
+.pod-note.fail { color: var(--fail); }
+.pod-hint { margin: .4rem 0 0; font-size: .8rem; color: var(--text-3); }
+#pod-fails { margin: .7rem 0 0; padding-left: 1.1rem; font-size: .78rem; color: var(--text-3); }
+#pod-fails:not(:empty)::before {
+  content: "Left out"; display: block; margin: 0 0 .2rem -1.1rem;
+  font-weight: 650; color: var(--text-2);
+}
+
 /* ---------- phone: one column at a time ---------- */
 /* body[data-view] (set by main.ts) picks the column; the resizers and saved
    collapsed widths are desktop-only. */
@@ -352,10 +377,13 @@ dialog #modal-close { margin-top: .9rem; align-self: flex-start; }
   .app-name, #kbd-hint, .col-resizer { display: none; }
   body:not([data-view="emails"]) header h1 { display: none; }
   body:not([data-view="emails"]) #back-btn { display: inline-flex; }
+  /* Back joins the header here, and with the podcast button there is no room
+     left on a 375px screen; the log stays one step back, on the list. */
+  body:not([data-view="emails"]) #log-btn { display: none; }
   .header-actions { gap: .45rem; }
   .switch-label { font-size: .78rem; }
   header button, .switch-label { white-space: nowrap; }
-  .to-kindle { display: none; }
+  .to-kindle, .podcast-label { display: none; }
   button { padding: .5rem .8rem; }
 
   main { display: block; position: relative; }
