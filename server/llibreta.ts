@@ -1,5 +1,5 @@
 // Saving articles as notes in the Llibreta (the user's second brain), so that
-// what went into a podcast can be asked about later. The Llibreta organises
+// what went into a podcast or to the Kindle can be asked about later. The Llibreta organises
 // each article itself (title, tags, embedding) and answers once it has, which
 // can take a minute; so nothing here runs inside a request. Articles wait in
 // an outbox and one sender works through it, one article at a time.
@@ -78,7 +78,8 @@ export function plainUrl(url: string): string {
     return url;
   }
   for (const key of [...u.searchParams.keys()]) {
-    if (/^(utm_.+|fbclid|gclid|mc_cid|mc_eid)$/i.test(key)) {
+    // HubSpot's (_hsenc, _hsmi, __hs*) also name the subscriber the email went to.
+    if (/^(utm_.+|fbclid|gclid|mc_cid|mc_eid|_hsenc|_hsmi|__hs[a-z]+)$/i.test(key)) {
       u.searchParams.delete(key);
     }
   }
@@ -97,6 +98,36 @@ export function noteworthy<T extends { kind: string; msgId: string; pulledIn: bo
 ): T[] {
   const expanded = new Set(pieces.filter((p) => p.pulledIn).map((p) => p.msgId));
   return pieces.filter((p) => !(p.kind === "body" && expanded.has(p.msgId)));
+}
+
+/**
+ * One piece, as the note the Llibreta will get; null when it has no text. An
+ * article is known by its address, so the same one reaching a podcast and the
+ * Kindle is one note; a whole newsletter has no address of its own and its
+ * Gmail id stands in.
+ */
+export function notePiece(
+  p: {
+    kind: string; msgId: string; url: string | null; title: string;
+    source: string; via?: string | null; text: string;
+  },
+  channel: "podcast" | "kindle",
+  collection: string | null,
+): store.NotePiece | null {
+  if (!p.text.trim()) return null;
+  const url = p.kind === "link" && p.url ? plainUrl(p.url) : null;
+  return {
+    externalId: url ?? `gmail:${p.msgId}`,
+    messageId: p.msgId,
+    kind: p.kind,
+    url,
+    title: p.title,
+    source: p.source,
+    via: p.via ?? null,
+    channel,
+    collection,
+    text: p.text,
+  };
 }
 
 /** How long to wait before try number `attempts + 1`: a minute, then longer, up to six hours. */

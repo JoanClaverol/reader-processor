@@ -12,7 +12,7 @@ const test = require("node:test");
 const assert = require("node:assert/strict");
 const { parseLlibreta } = require("../dist-server/config");
 const store = require("../dist-server/store");
-const { postArticle, drainOutbox, retryDelayMs, plainUrl, noteworthy, RejectedError } = require("../dist-server/llibreta");
+const { postArticle, drainOutbox, retryDelayMs, plainUrl, noteworthy, notePiece, RejectedError } = require("../dist-server/llibreta");
 
 const piece = (over = {}) => ({
   externalId: "https://example.com/a",
@@ -90,6 +90,10 @@ test("plainUrl drops tracking so one article has one address", () => {
     "https://example.com/a/?page=2",
   );
   assert.equal(plainUrl("https://example.com/a?id=7&fbclid=x"), "https://example.com/a?id=7");
+  assert.equal(
+    plainUrl("https://example.com/a/?_hsenc=p2ANqtz-_abc&_hsmi=123&__hstc=9"),
+    "https://example.com/a/",
+  );
   assert.equal(plainUrl("not a url"), "not a url");
 });
 
@@ -106,6 +110,30 @@ test("noteworthy keeps the news and drops the roundup it was listed in", () => {
   assert.deepEqual(kept, [
     "story a", "story b", "essay", "ticked by hand", "roundup with no story fetched",
   ]);
+});
+
+test("notePiece names an article by its address and a newsletter by its Gmail id", () => {
+  const article = notePiece({
+    kind: "link", msgId: "m1", url: "https://news.example/a?utm_source=x#top",
+    title: "A", source: "news.example", text: "body",
+  }, "kindle", null);
+  assert.equal(article.externalId, "https://news.example/a");
+  assert.equal(article.url, "https://news.example/a");
+  assert.equal(article.channel, "kindle");
+  assert.equal(article.via, null);
+  assert.equal(article.collection, null);
+
+  const letter = notePiece({
+    kind: "body", msgId: "m2", url: null, title: "Weekly", source: "Someone", text: "body",
+  }, "kindle", "Reading digest — Dec 11");
+  assert.equal(letter.externalId, "gmail:m2");
+  assert.equal(letter.url, null);
+  assert.equal(letter.collection, "Reading digest — Dec 11");
+
+  // Nothing to read is nothing to keep.
+  assert.equal(notePiece({
+    kind: "link", msgId: "m3", url: "https://news.example/b", title: "B", source: "s", text: "  ",
+  }, "kindle", null), null);
 });
 
 test("retryDelayMs backs off from a minute to six hours", () => {
@@ -214,4 +242,13 @@ test("postArticle reaches a real HTTP server on this machine", async () => {
   } finally {
     server.close();
   }
+});
+
+test("an article sent to the Kindle after a podcast is still one note", () => {
+  const same = (channel) => notePiece({
+    kind: "link", msgId: "m9", url: "https://news.example/once?utm_medium=email",
+    title: "Once", source: "news.example", text: "body",
+  }, channel, null);
+  assert.equal(store.enqueueNote(same("podcast")), true);
+  assert.equal(store.enqueueNote(same("kindle")), false);
 });
