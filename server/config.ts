@@ -1,4 +1,4 @@
-import { existsSync, readFileSync } from "fs";
+import { chmodSync, existsSync, readFileSync } from "fs";
 import os from "os";
 import path from "path";
 import { parse } from "smol-toml";
@@ -24,11 +24,57 @@ export const APP_HOME = resolveAppHome();
 export const DATA_DIR = path.join(APP_HOME, "data");
 const CONFIG_PATH = path.join(APP_HOME, "config.toml");
 
+/** A site the user subscribes to, and how to sign in to it as them. */
+export interface SiteLogin {
+  /** Bare hostname, lower case, no "www.". */
+  host: string;
+  username: string;
+  password: string;
+  loginUrl: string;
+}
+
 export interface Config {
   kindleEmail: string;
   sourceLabel: string;
   sentLabel: string;
   daysBack: number;
+  siteLogins: SiteLogin[];
+}
+
+const bareHost = (host: string) => host.trim().toLowerCase().replace(/^www\./, "");
+
+/**
+ * Read the [[site_login]] blocks. Strict on purpose: the login URL is where
+ * the password gets posted, so it must be https and on the site it is for —
+ * a typo or a pasted look-alike must fail here, not send the password away.
+ * Errors name the host only, never the credentials.
+ */
+export function parseSiteLogins(raw: unknown): SiteLogin[] {
+  if (raw === undefined) return [];
+  if (!Array.isArray(raw)) {
+    throw new Error("site_login must be written as [[site_login]] blocks");
+  }
+  return raw.map((entry, i) => {
+    const e = (entry ?? {}) as Record<string, unknown>;
+    const host = bareHost(String(e.host ?? ""));
+    const where = `site_login #${i + 1}${host ? ` (${host})` : ""}`;
+    if (!/^[a-z0-9-]+(\.[a-z0-9-]+)+$/.test(host)) {
+      throw new Error(`${where}: host must be a plain domain such as "example.com"`);
+    }
+    const username = String(e.username ?? "");
+    const password = String(e.password ?? "");
+    if (!username || !password) throw new Error(`${where}: username and password are required`);
+    let login: URL;
+    try {
+      login = new URL(String(e.login_url ?? `https://${host}/wp-login.php`));
+    } catch {
+      throw new Error(`${where}: login_url is not a valid URL`);
+    }
+    if (login.protocol !== "https:" || bareHost(login.hostname) !== host || login.port) {
+      throw new Error(`${where}: login_url must be an https address on ${host}`);
+    }
+    return { host, username, password, loginUrl: login.href };
+  });
 }
 
 export function loadConfig(): Config {
@@ -46,10 +92,25 @@ export function loadConfig(): Config {
   if (!Number.isInteger(daysBack) || daysBack < 1) {
     throw new Error(`${CONFIG_PATH}: days_back must be a whole number of days, 1 or more`);
   }
+  let siteLogins: SiteLogin[];
+  try {
+    siteLogins = parseSiteLogins(raw.site_login);
+  } catch (e) {
+    throw new Error(`${CONFIG_PATH}: ${(e as Error).message}`);
+  }
+  if (siteLogins.length) {
+    // The file now holds passwords; make it owner-only, as the token already is.
+    try {
+      chmodSync(CONFIG_PATH, 0o600);
+    } catch {
+      /* not ours to change */
+    }
+  }
   return {
     kindleEmail,
     sourceLabel: String(raw.source_label ?? "newsletter"),
     sentLabel: String(raw.sent_label ?? "kindle-sent"),
     daysBack,
+    siteLogins,
   };
 }

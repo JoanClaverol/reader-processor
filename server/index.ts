@@ -6,6 +6,7 @@ import * as store from "./store";
 import * as gmail from "./gmail";
 import { cleanNewsletterHtml, analyzeNewsletter, domainOf, roundupLinks } from "./extract";
 import { fetchArticle, cleanArticleHtml, resolveFinalUrl, FetchError } from "./fetchArticle";
+import { loginFor } from "./siteAuth";
 import { textOf, wordCountOfText } from "./html";
 import { checkBounces } from "./bounces";
 import { buildEpub, type EpubSection } from "./epub";
@@ -77,9 +78,15 @@ async function getMessage(g: gmail.Gmail, msgId: string): Promise<store.CachedMe
 
 async function getArticleCached(url: string) {
   const cached = store.getArticle(url);
-  if (cached) return { url: cached.final_url, title: cached.title, html: cached.html };
+  // A copy fetched before the site had a [[site_login]] is the teaser above
+  // the paywall; fetch it again signed in. Judged by where the article lives,
+  // not by the key, which is usually a newsletter's tracking link.
+  const stale = !!cached && !cached.authed && !!loginFor(cached.final_url);
+  if (cached && !stale) return { url: cached.final_url, title: cached.title, html: cached.html };
   const article = await fetchArticle(url);
-  store.putArticle(url, article.url, article.title, article.html, wordCountOf(article.html));
+  store.putArticle(
+    url, article.url, article.title, article.html, wordCountOf(article.html), !!article.authed,
+  );
   return article;
 }
 
@@ -195,7 +202,9 @@ app.post("/api/article/paste", async (req, res) => {
   const title =
     String(req.body?.title ?? "").replace(/\s+/g, " ").trim() || domainOf(finalUrl);
   // Keyed by the URL the dashboard asked for, so preview and send find it.
-  store.putArticle(url, finalUrl, title, html, wordCountOfText(text));
+  // Marked as the subscriber's copy: it came from the user's own browser, and
+  // a later signed-in refetch must not overwrite what they chose to paste.
+  store.putArticle(url, finalUrl, title, html, wordCountOfText(text), true);
   res.json({ title, url: finalUrl });
 });
 

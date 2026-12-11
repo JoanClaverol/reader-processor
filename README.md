@@ -115,13 +115,30 @@ a link to fetch and preview the article behind it. Tick checkboxes and send in
 batch. Drag the column dividers to resize (double-click to collapse), and
 watch send progress in the bar under the header.
 
+## Paywalled articles
+
+For a site you subscribe to, add a `[[site_login]]` block to `config.toml`
+(see [`config.toml.example`](config.toml.example)). When an article on that
+site comes back signed out, the app signs in with your account and fetches it
+again, so the Kindle and the podcast get the whole piece instead of the teaser.
+Copies cached before the block existed are refetched on their own.
+
+- Works with the standard WordPress login form (`wp-login.php`), nothing else.
+- The session is kept in memory only, and is sent to that site over https and
+  to no other host, not even across a redirect.
+- If signing in fails, the article fails with a message saying so rather than
+  passing the teaser off as the article, and the app waits ten minutes before
+  trying the login again. "Paste article" still works for that piece.
+- The password sits in `config.toml` in plain text; the file is made
+  owner-only. Use a password you use nowhere else.
+
 ## Where things live
 
 State is kept in `~/.reader-processor/` by default (or the repo root if a
 `config.toml` / `data/` already exists there; override with
 `$READER_PROCESSOR_HOME`):
 
-- `config.toml` — your settings.
+- `config.toml` — your settings (and any `[[site_login]]` passwords).
 - `data/credentials.json` — your Google OAuth client (you created it).
 - `data/token.json` — your Gmail token (owner-only file permissions).
 - `data/reader-processor.db` — message/article cache and send log.

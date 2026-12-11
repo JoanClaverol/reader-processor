@@ -12,3 +12,14 @@ sent_label = "kindle-sent"
 
 # How many days back to show in the queue.
 days_back = 14
+
+# Optional: sites you pay for, so paywalled articles arrive whole instead of
+# as the teaser. Your own subscription only. Works with sites that use the
+# standard WordPress login. The password is stored here in plain text (the
+# file is made owner-only), so use one you don't use anywhere else.
+#
+# [[site_login]]
+# host = "example.com"
+# username = "you@example.com"
+# password = "..."
+# login_url = "https://example.com/wp-login.php"   # optional; this is the default

@@ -253,3 +253,248 @@ test("buildDigest makes a PDF whose xref points at every object", () => {
   assert.ok(all.includes("(2. Second piece) Tj"));
   assert.ok(all.includes("(\\(parens\\) and \\\\ backslash) Tj"));
 });
+
+// ---- site sign-in (paywalled articles) ----
+const { parseSiteLogins } = require("../dist-server/config");
+const siteAuth = require("../dist-server/siteAuth");
+const { isLoggedIn } = require("../dist-server/fetchArticle");
+
+const EOM = { host: "news.example", username: "reader", password: "s3cret-pw", loginUrl: "https://news.example/wp-login.php" };
+const loginResponse = (cookies, status = 302) => {
+  const headers = new Headers();
+  for (const c of cookies) headers.append("set-cookie", c);
+  return new Response(null, { status, headers });
+};
+const GOOD_COOKIES = [
+  "wordpress_test_cookie=WP%20Cookie%20check; path=/; secure",
+  "wordpress_sec_abc=reader%7C1%7Ctok; path=/wp-admin; secure; HttpOnly",
+  "wordpress_logged_in_abc=reader%7C1%7Ctok; path=/; secure; HttpOnly",
+  "wordpress_logged_in_abc=reader%7C1%7Ctok; path=/blog; secure; HttpOnly",
+];
+
+test("parseSiteLogins normalises the host and defaults to the WordPress login", () => {
+  assert.deepEqual(parseSiteLogins(undefined), []);
+  assert.deepEqual(
+    parseSiteLogins([{ host: " WWW.News.Example ", username: "reader", password: "s3cret-pw" }]),
+    [EOM],
+  );
+  const custom = parseSiteLogins([{ ...EOM, login_url: "https://www.news.example/entrar/" }]);
+  assert.equal(custom[0].loginUrl, "https://www.news.example/entrar/");
+});
+
+test("parseSiteLogins refuses a login URL that would send the password elsewhere", () => {
+  const base = { host: "news.example", username: "reader", password: "s3cret-pw" };
+  for (const login_url of [
+    "http://news.example/wp-login.php", "https://news.example.evil.test/wp-login.php",
+    "https://evil-news.example/wp-login.php", "https://news.example:8443/wp-login.php", "nope",
+  ]) {
+    assert.throws(() => parseSiteLogins([{ ...base, login_url }]), /login_url/, login_url);
+  }
+  for (const bad of [{ ...base, password: "" }, { ...base, username: undefined }, { ...base, host: "https://news.example/" }, "x"]) {
+    assert.throws(() => parseSiteLogins([bad]), (e) => !/s3cret-pw/.test(e.message));
+  }
+  assert.throws(() => parseSiteLogins({ host: "news.example" }), /\[\[site_login\]\]/);
+});
+
+test("the session cookie only ever goes to the configured site over https", async () => {
+  siteAuth.configureSiteAuth({ logins: () => [EOM], fetcher: async () => loginResponse(GOOD_COOKIES) });
+  await siteAuth.signIn("https://news.example/a", null);
+  for (const url of ["https://news.example/a", "https://www.news.example/b?x=1", "https://NEWS.example/"]) {
+    assert.match(siteAuth.cookieFor(url), /wordpress_logged_in_abc=/, url);
+  }
+  for (const url of [
+    "http://news.example/a", "https://evil-news.example/a", "https://news.example.evil.test/a",
+    "https://sub.news.example/a", "https://news.example:8443/a", "https://other.example/", "not a url",
+  ]) {
+    assert.equal(siteAuth.cookieFor(url), null, url);
+    assert.equal(siteAuth.loginFor(url), null, url);
+  }
+});
+
+test("cookieHeaderFrom keeps live cookies once and drops the ones being cleared", () => {
+  assert.equal(
+    siteAuth.cookieHeaderFrom([
+      ...GOOD_COOKIES,
+      "old_session= ; expires=Thu, 01 Jan 1970 00:00:00 GMT; path=/",
+      "gone=deleted; Max-Age=0; path=/",
+      "malformed",
+    ]),
+    "wordpress_test_cookie=WP%20Cookie%20check; wordpress_sec_abc=reader%7C1%7Ctok; wordpress_logged_in_abc=reader%7C1%7Ctok",
+  );
+});
+
+test("signIn posts the WordPress form once for callers that race", async () => {
+  const calls = [];
+  siteAuth.configureSiteAuth({
+    logins: () => [EOM],
+    fetcher: async (url, init) => {
+      calls.push({ url, init });
+      await new Promise((r) => setTimeout(r, 10));
+      return loginResponse(GOOD_COOKIES);
+    },
+  });
+  await Promise.all([1, 2, 3, 4].map(() => siteAuth.signIn("https://news.example/a", null)));
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0].url, "https://news.example/wp-login.php");
+  assert.equal(calls[0].init.method, "POST");
+  const form = new URLSearchParams(calls[0].init.body);
+  assert.equal(form.get("log"), "reader");
+  assert.equal(form.get("pwd"), "s3cret-pw");
+  assert.equal(form.get("rememberme"), "forever");
+  // A request that went out before the sign-in finished reuses it, no second post.
+  await siteAuth.signIn("https://news.example/b", null);
+  assert.equal(calls.length, 1);
+});
+
+test("a refused sign-in is not repeated for ten minutes and never leaks the password", async () => {
+  let calls = 0;
+  let clock = 1_000_000;
+  siteAuth.configureSiteAuth({
+    logins: () => [EOM],
+    now: () => clock,
+    fetcher: async () => {
+      calls++;
+      return loginResponse(["wordpress_test_cookie=WP%20Cookie%20check; path=/"], 200);
+    },
+  });
+  const refused = (e) =>
+    e instanceof siteAuth.SiteLoginError && /news\.example did not accept/.test(e.message) &&
+    !/s3cret-pw|reader\b/.test(e.message);
+  await assert.rejects(siteAuth.signIn("https://news.example/a", null), refused);
+  clock += 9 * 60_000;
+  await assert.rejects(siteAuth.signIn("https://news.example/a", null), /not trying again for 1 min/);
+  assert.equal(calls, 1);
+  assert.equal(siteAuth.cookieFor("https://news.example/a"), null);
+  clock += 2 * 60_000;
+  await assert.rejects(siteAuth.signIn("https://news.example/a", null), refused);
+  assert.equal(calls, 2);
+});
+
+test("corrected credentials are tried at once, without waiting out the old failure", async () => {
+  let current = EOM;
+  let calls = 0;
+  siteAuth.configureSiteAuth({
+    logins: () => [current],
+    fetcher: async (_url, init) => {
+      calls++;
+      const ok = new URLSearchParams(init.body).get("pwd") === "right";
+      return ok ? loginResponse(GOOD_COOKIES) : loginResponse([], 200);
+    },
+  });
+  await assert.rejects(siteAuth.signIn("https://news.example/a", null), /did not accept/);
+  current = { ...EOM, password: "right" };
+  await siteAuth.signIn("https://news.example/a", null);
+  assert.equal(calls, 2);
+});
+
+test("a session the site ignores is not renewed for every article", async () => {
+  let calls = 0;
+  let clock = 5_000_000;
+  siteAuth.configureSiteAuth({
+    logins: () => [EOM],
+    now: () => clock,
+    fetcher: async () => {
+      calls++;
+      return loginResponse([`wordpress_logged_in_abc=session${calls}; path=/`]);
+    },
+  });
+  await siteAuth.signIn("https://news.example/a", null);
+  const first = siteAuth.cookieFor("https://news.example/a");
+  // The page still came back signed out with the brand-new cookie.
+  await assert.rejects(siteAuth.signIn("https://news.example/a", first), /right after signing in/);
+  assert.equal(calls, 1);
+  // Weeks later the same thing means the session expired: sign in again.
+  clock += 15 * 86_400_000;
+  await siteAuth.signIn("https://news.example/a", first);
+  assert.equal(calls, 2);
+  assert.match(siteAuth.cookieFor("https://news.example/a"), /session2/);
+  siteAuth.configureSiteAuth();
+});
+
+test("isLoggedIn reads WordPress's body class", () => {
+  const page = (cls) => parsePage(Buffer.from(`<html><body class="${cls}"><p>x</p></body></html>`), "text/html", "https://news.example/a");
+  assert.equal(isLoggedIn(page("single logged-in member")), true);
+  assert.equal(isLoggedIn(page("single not-member not-logged-in")), false);
+});
+
+test("safeFetch asks for the cookie at every hop, so it never follows a redirect off-site", async () => {
+  const realFetch = globalThis.fetch;
+  const seen = [];
+  globalThis.fetch = async (url, init) => {
+    seen.push({ url: String(url), cookie: new Headers(init.headers).get("cookie"), ua: new Headers(init.headers).get("user-agent") });
+    return seen.length === 1
+      ? new Response(null, { status: 302, headers: { location: "https://8.8.8.8/landing" } })
+      : new Response("ok");
+  };
+  try {
+    const resp = await safeFetch(
+      "https://93.184.216.34/start",
+      { headers: { "User-Agent": "ua", Cookie: "stray=1" } },
+      { cookieFor: (u) => (u.hostname === "93.184.216.34" ? "session=abc" : null) },
+    );
+    assert.equal(await resp.text(), "ok");
+    assert.deepEqual(seen, [
+      { url: "https://93.184.216.34/start", cookie: "session=abc", ua: "ua" },
+      { url: "https://8.8.8.8/landing", cookie: null, ua: "ua" },
+    ]);
+    seen.length = 0;
+    const first = await safeFetch("https://93.184.216.34/start", {}, { follow: false });
+    assert.equal(first.status, 302);
+    assert.equal(seen.length, 1);
+  } finally {
+    globalThis.fetch = realFetch;
+  }
+});
+
+test("fetchArticle signs in when a subscribed site serves the signed-out page", async () => {
+  const { fetchArticle } = require("../dist-server/fetchArticle");
+  const SITE = "93.184.216.34"; // an IP literal, so no DNS is needed
+  const full = "<p>" + "The whole article, for subscribers only. ".repeat(20) + "</p>";
+  const page = (cls, inner) =>
+    new Response(`<!doctype html><html><head><title>Piece</title></head><body class="${cls}"><article><h1>Piece</h1>${inner}</article></body></html>`,
+      { headers: { "content-type": "text/html; charset=utf-8" } });
+  const realFetch = globalThis.fetch;
+  const seen = [];
+  const respond = (u, cookie) => {
+    if (u.host === "8.8.8.8") {
+      return new Response(null, { status: 302, headers: { location: `https://${SITE}/piece/` } });
+    }
+    if (u.pathname === "/wp-login.php") {
+      return loginResponse(["wordpress_logged_in_abc=tok; path=/; secure"]);
+    }
+    return cookie?.includes("wordpress_logged_in_abc=tok")
+      ? page("single logged-in", full)
+      : page("single not-member", "<p>" + "Only the teaser above the paywall. ".repeat(10) + "</p>");
+  };
+  globalThis.fetch = async (url, init) => {
+    const u = new URL(String(url));
+    const cookie = new Headers(init.headers).get("cookie");
+    seen.push(`${init.method ?? "GET"} ${u.host}${u.pathname} ${cookie ? "cookie" : "-"}`);
+    const resp = respond(u, cookie);
+    // A hand-made Response has no url; a fetched one names what it answered.
+    Object.defineProperty(resp, "url", { value: u.href });
+    return resp;
+  };
+  siteAuth.configureSiteAuth({
+    logins: () => [{ host: SITE, username: "reader", password: "s3cret-pw", loginUrl: `https://${SITE}/wp-login.php` }],
+  });
+  try {
+    const article = await fetchArticle("https://8.8.8.8/track/abc");
+    assert.equal(article.authed, true);
+    assert.equal(article.url, `https://${SITE}/piece/`);
+    assert.match(article.html, /for subscribers only/);
+    assert.doesNotMatch(article.html, /teaser/);
+    assert.deepEqual(seen, [
+      "GET 8.8.8.8/track/abc -",          // the tracker never sees the session
+      `GET ${SITE}/piece/ -`,
+      `POST ${SITE}/wp-login.php cookie`,  // WordPress's test cookie only
+      `GET ${SITE}/piece/ cookie`,
+    ]);
+    seen.length = 0;
+    await fetchArticle(`https://${SITE}/piece/`);
+    assert.deepEqual(seen, [`GET ${SITE}/piece/ cookie`]); // session reused, no second sign-in
+  } finally {
+    globalThis.fetch = realFetch;
+    siteAuth.configureSiteAuth();
+  }
+});

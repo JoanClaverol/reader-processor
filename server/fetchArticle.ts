@@ -3,12 +3,11 @@
 // images), fall back to Mozilla Readability, then clean the result.
 import { Readability } from "@mozilla/readability";
 import { parseHtml, textOf } from "./html";
-import { BlockedAddressError, readCapped, safeFetch } from "./safeFetch";
+import { BlockedAddressError, BROWSER_UA, readCapped, safeFetch } from "./safeFetch";
+import { cookieFor, loginFor, signIn, SiteLoginError } from "./siteAuth";
 
 export const FETCH_HEADERS = {
-  "User-Agent":
-    "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 " +
-    "(KHTML, like Gecko) Version/17.4 Safari/605.1.15",
+  "User-Agent": BROWSER_UA,
   Accept: "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
   "Accept-Language": "en-US,en;q=0.9",
 };
@@ -109,6 +108,8 @@ export interface Article {
   url: string;
   title: string;
   html: string;
+  /** Fetched signed in to the site, as a [[site_login]] subscriber. */
+  authed?: boolean;
 }
 
 /** Find the most text-rich known content container, or null. */
@@ -318,23 +319,28 @@ export function parsePage(bytes: Buffer, contentType: string, url: string): Docu
   return parseHtml(bytes, url, htmlType ? contentType : undefined);
 }
 
-/** hops counts JS redirect pages already followed, so two can't ping-pong. */
-export async function fetchArticle(url: string, hops = 0): Promise<Article> {
-  let protocol: string;
-  try {
-    protocol = new URL(url).protocol;
-  } catch {
-    throw new FetchError(`not a valid URL: ${url}`);
-  }
-  if (protocol !== "http:" && protocol !== "https:") {
-    throw new FetchError(`refusing to fetch non-http(s) URL: ${url}`);
-  }
+interface Page {
+  url: string;
+  status: number;
+  ctype: string;
+  bytes: Buffer;
+  /** Only ever searched for ASCII markers and links; parsePage does the real decode. */
+  body: string;
+  /** The session cookie the final hop went out with, if any. */
+  sentCookie: string | null;
+}
+
+/** One guarded download of an HTML page, with every refusal turned into a FetchError. */
+async function fetchPage(url: string): Promise<Page> {
+  let sentCookie: string | null = null;
   let resp: Response;
   try {
-    resp = await safeFetch(url, {
-      headers: FETCH_HEADERS,
-      signal: AbortSignal.timeout(25_000),
-    });
+    resp = await safeFetch(
+      url,
+      { headers: FETCH_HEADERS, signal: AbortSignal.timeout(25_000) },
+      // Asked per hop, so the last answer is what the final page was sent.
+      { cookieFor: (hop) => (sentCookie = cookieFor(hop)) },
+    );
   } catch (e) {
     throw new FetchError(e instanceof BlockedAddressError ? e.message : `fetch failed: ${e}`);
   }
@@ -349,7 +355,6 @@ export async function fetchArticle(url: string, hops = 0): Promise<Article> {
   if (bytes === null) {
     throw new FetchError(`page is too large to process (over ${MAX_PAGE_BYTES / 1024 / 1024} MB)`);
   }
-  // Only ever searched for ASCII markers and links; the real decode is below.
   const body = bytes.toString("utf8");
   const host = hostOf(resp.url);
   if (!resp.ok) {
@@ -365,9 +370,55 @@ export async function fetchArticle(url: string, hops = 0): Promise<Article> {
   if (!ctype.includes("html") && !/^\s*<(!doctype|html)/i.test(body)) {
     throw new FetchError(`not an HTML page (content-type: ${ctype || "unknown"})`);
   }
-  const next = hops < 2 ? interstitialTarget(resp.url, body) : null;
+  return { url: resp.url, status: resp.status, ctype, bytes, body, sentCookie };
+}
+
+/** WordPress marks the page of a signed-in visitor on its <body>. */
+export function isLoggedIn(doc: Document): boolean {
+  return !!doc.body?.classList.contains("logged-in");
+}
+
+/** hops counts JS redirect pages already followed, so two can't ping-pong. */
+export async function fetchArticle(url: string, hops = 0): Promise<Article> {
+  let protocol: string;
+  try {
+    protocol = new URL(url).protocol;
+  } catch {
+    throw new FetchError(`not a valid URL: ${url}`);
+  }
+  if (protocol !== "http:" && protocol !== "https:") {
+    throw new FetchError(`refusing to fetch non-http(s) URL: ${url}`);
+  }
+  let page = await fetchPage(url);
+  const next = hops < 2 ? interstitialTarget(page.url, page.body) : null;
   if (next) return fetchArticle(next, hops + 1);
-  const doc = parsePage(bytes, ctype, resp.url);
+  let doc = parsePage(page.bytes, page.ctype, page.url);
+
+  // A site the user subscribes to: what came back signed out is the teaser
+  // above the paywall. Sign in and ask again rather than pass it off as the
+  // article — and if that can't be done, say so instead of sending the teaser.
+  let authed = false;
+  if (loginFor(page.url)) {
+    if (!isLoggedIn(doc)) {
+      const site = hostOf(page.url);
+      try {
+        await signIn(page.url, page.sentCookie);
+      } catch (e) {
+        if (!(e instanceof SiteLoginError)) throw e;
+        throw new FetchError(`${e.message} — ${PASTE_HINT}`, true);
+      }
+      page = await fetchPage(page.url);
+      doc = parsePage(page.bytes, page.ctype, page.url);
+      if (!loginFor(page.url) || !isLoggedIn(doc)) {
+        throw new FetchError(
+          `signed in to ${site} but it still serves the signed-out page — ${PASTE_HINT}`, true,
+        );
+      }
+    }
+    authed = true;
+  }
+  const { body, status } = page;
+  const host = hostOf(page.url);
 
   let rawHtml: string;
   let title: string;
@@ -379,7 +430,7 @@ export async function fetchArticle(url: string, hops = 0): Promise<Article> {
     const article = new Readability(doc).parse();
     if (!article?.content) {
       // A wall that answers 200 with a challenge page lands here, not above.
-      const wall = detectBotWall(resp.status, body);
+      const wall = detectBotWall(status, body);
       if (wall) throw new BlockedError(`${host} ${wall} — ${PASTE_HINT}`);
       throw new FetchError(
         `couldn't extract readable content from this page — ${PASTE_HINT}`, true,
@@ -389,10 +440,10 @@ export async function fetchArticle(url: string, hops = 0): Promise<Article> {
     title = (article.title ?? "").trim();
   }
 
-  const html = cleanArticleHtml(rawHtml, resp.url);
+  const html = cleanArticleHtml(rawHtml, page.url);
   const textLength = textOf(html).trim().length;
   if (textLength < 200) {
-    const wall = detectBotWall(resp.status, body);
+    const wall = detectBotWall(status, body);
     if (wall) throw new BlockedError(`${host} ${wall} — ${PASTE_HINT}`);
     throw new FetchError(
       `extraction produced almost no text (paywall or JS-only page?) — ${PASTE_HINT}`, true,
@@ -400,5 +451,5 @@ export async function fetchArticle(url: string, hops = 0): Promise<Article> {
   }
   // A scraped <h1> can span nested elements (banners, badges), yielding a
   // multi-line textContent; collapse it so titles are always one line.
-  return { url: resp.url, title: (title || url).replace(/\s+/g, " ").trim(), html };
+  return { url: page.url, title: (title || url).replace(/\s+/g, " ").trim(), html, authed };
 }
