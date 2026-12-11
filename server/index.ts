@@ -12,7 +12,7 @@ import { checkBounces } from "./bounces";
 import { buildEpub, type EpubSection } from "./epub";
 import { minutesFor, wordCountOf } from "./stats";
 import { buildDigest, digestName, htmlToText, podcastPrompts } from "./podcast";
-import { drainOutbox, noteworthy, plainUrl } from "./llibreta";
+import { drainOutbox, notePiece, noteworthy } from "./llibreta";
 
 const app = express();
 app.disable("x-powered-by");
@@ -139,6 +139,7 @@ app.get("/api/newsletters", async (_req, res) => {
       newsletters: await loadNewsletters(config),
       kindle_email: config.kindleEmail,
       days_back: config.daysBack,
+      notes_enabled: config.llibreta !== null,
     });
   } catch (e) {
     const authRequired = gmail.isAuthError(e);
@@ -294,6 +295,8 @@ app.post("/api/send", async (req, res) => {
     return res.status(400).json({ error: "each item needs a msg_id and kind body|link (links need a url)" });
   }
   const bundle: boolean = !!req.body?.bundle && items.length > 1;
+  // Asked for by the dashboard's switch; a request without it saves nothing.
+  const wantNotes: boolean = req.body?.notes === true;
   // Setup problems (no config, no token) must reach the dashboard as JSON, not
   // as Express's HTML error page.
   let config: Config;
@@ -310,6 +313,8 @@ app.post("/api/send", async (req, res) => {
   }
   const results: SendResult[] = [];
   const touched = new Set<string>();
+  // What reached the Kindle, to be kept as notes once the sends are done.
+  const delivered: { r: Resolved; collection: string | null }[] = [];
 
   // The book is in Amazon's hands before this row is ever written, so a failed
   // write must never be reported as a failed send. It used to be: recordSent
@@ -363,6 +368,7 @@ app.post("/api/send", async (req, res) => {
       }
       logSent(r.item, r.section.title, "sent", `in "${bookTitle}"`, filename);
       touched.add(r.item.msg_id);
+      delivered.push({ r, collection: bookTitle });
       results.push({ title: r.section.title, ok: true, detail: `chapter of "${bookTitle}"` });
     }
   } else {
@@ -379,6 +385,7 @@ app.post("/api/send", async (req, res) => {
       }
       logSent(r.item, r.section.title, "sent", "", filename);
       touched.add(r.item.msg_id);
+      delivered.push({ r, collection: null });
       results.push({ title: r.section.title, ok: true, detail: "" });
     }
   }
@@ -406,7 +413,26 @@ app.post("/api/send", async (req, res) => {
       warn(`${String((e as Error).message ?? e)} — everything above was still sent`);
     }
   }
-  res.json({ results });
+  // What was sent is also kept as notes in the Llibreta, like a podcast's
+  // articles. Bookkeeping again: it can add a warning, never undo a send.
+  let notes: { queued: number; already: number } | undefined;
+  const llibreta = wantNotes ? config.llibreta : null;
+  if (llibreta && delivered.length > 0) {
+    try {
+      let queued = 0;
+      for (const d of delivered) if (queueNote(d.r, "kindle", d.collection)) queued++;
+      notes = { queued, already: delivered.length - queued };
+      void drainOutbox(llibreta).catch(() => {});
+    } catch (e) {
+      results.push({
+        title: "Llibreta notes",
+        ok: false,
+        warning: true,
+        detail: `couldn't queue the notes — ${String((e as Error).message ?? e)} — everything above was still sent`,
+      });
+    }
+  }
+  res.json({ results, notes });
 });
 
 // The selection as one PDF for NotebookLM, plus the prompts for its Audio
@@ -493,6 +519,22 @@ function podcastRequest(
   }
 }
 
+/** Put one resolved piece in the notes outbox; false when it was already saved or queued. */
+function queueNote(
+  r: Resolved, channel: "podcast" | "kindle", collection: string | null, via?: string,
+): boolean {
+  const piece = notePiece({
+    kind: r.item.kind,
+    msgId: r.item.msg_id,
+    url: r.section.sourceUrl ?? r.item.url ?? null,
+    title: r.section.title,
+    source: r.author,
+    via,
+    text: htmlToText(r.section.html),
+  }, channel, collection);
+  return piece !== null && store.enqueueNote(piece);
+}
+
 /** The [llibreta] block, or null when there is none or the config can't be read. */
 function llibretaConfig(): Config["llibreta"] {
   try {
@@ -565,24 +607,7 @@ app.post("/api/podcast/notes", async (req, res) => {
   }))).map((k) => k.r);
   let queued = 0;
   for (const r of keep) {
-    const found = r.section.sourceUrl ?? r.item.url ?? null;
-    const url = found ? plainUrl(found) : null;
-    const text = htmlToText(r.section.html);
-    if (!text) continue;
-    const added = store.enqueueNote({
-      // A whole newsletter has no address of its own; its Gmail id stands in.
-      externalId: r.item.kind === "link" && url ? url : `gmail:${r.item.msg_id}`,
-      messageId: r.item.msg_id,
-      kind: r.item.kind,
-      url: r.item.kind === "link" ? url : null,
-      title: r.section.title,
-      source: r.author,
-      via: r.via ?? null,
-      channel: "podcast",
-      collection,
-      text,
-    });
-    if (added) queued++;
+    if (queueNote(r, "podcast", collection, r.via)) queued++;
   }
   void drainOutbox(llibreta).catch(() => {});
   res.json({ queued, already: keep.length - queued });

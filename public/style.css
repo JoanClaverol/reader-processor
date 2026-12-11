@@ -320,6 +320,7 @@ dialog #modal-close { margin-top: .9rem; align-self: flex-start; }
 /* Bookkeeping that failed after the book was already sent — not a delivery
    failure, so it reads as an aside rather than another red line. */
 .toast-warn { margin-top: .4rem; font-size: .8rem; color: var(--warn); }
+.toast-note { margin-top: .4rem; font-size: .8rem; color: var(--text-2); }
 
 /* ---------- paste-article dialog ---------- */
 .paste-hint { margin: 0 0 .7rem; font-size: .82rem; color: var(--text-3); }
@@ -347,8 +348,10 @@ dialog #modal-close { margin-top: .9rem; align-self: flex-start; }
   display: flex; align-items: center; gap: .5rem;
   margin: 0 0 .8rem; font-size: .86rem; color: var(--text-2);
 }
-#pod-roundups .switch, #pod-notes { margin-bottom: .8rem; }
-#pod-roundups .switch-label, #pod-notes .switch-label { font-size: .86rem; color: var(--text-1); }
+#pod-roundups .switch, #pod-notes, #log-notes { margin-bottom: .8rem; }
+#pod-roundups .switch-label, #pod-notes .switch-label, #log-notes .switch-label { font-size: .86rem; color: var(--text-1); }
+#log-notes .switch-label { white-space: normal; }
+#log-notes .switch-track { flex: none; }
 #pod-notes-status:empty { display: none; }
 #pod-notes-status { margin-top: .2rem; }
 .pod-styles { display: grid; gap: .4rem; margin-bottom: .9rem; }

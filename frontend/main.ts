@@ -164,6 +164,7 @@ async function loadNewsletters(): Promise<void> {
   awaitingAuthentication = false;
   newsletters = data.newsletters;
   sendBtn.title = `Deliver to ${data.kindle_email}`;
+  notesEnabled = data.notes_enabled === true;
   renderEmailList();
   const active = newsletters.find((n) => n.id === activeId);
   if (active) renderItems(active);
@@ -556,6 +557,13 @@ bundleCb.checked = localStorage.getItem("bundleMode") === "1";
 bundleCb.addEventListener("change", () =>
   localStorage.setItem("bundleMode", bundleCb.checked ? "1" : "0"));
 
+// Keep what is sent to Kindle as notes in Llibreta: possible only on a server
+// that has a Llibreta to save to, and on until turned off in the log dialog
+// (the header has no room for another switch on a phone).
+let notesEnabled = false;
+const kindleNotesOn = (): boolean => localStorage.getItem("kindleNotes") !== "off";
+const wantNotes = (): boolean => notesEnabled && kindleNotesOn();
+
 const sendProgress = $("send-progress");
 const sendProgressFill = $("send-progress-fill");
 
@@ -573,6 +581,9 @@ function progressEnd(): void {
   sendProgressFill.style.width = "0%";
 }
 
+/** Notes queued for Llibreta by the sends of one tap. */
+let notesQueued = 0;
+
 async function postSend(items: SelItem[], bundle: boolean): Promise<SendResult[]> {
   const resp = await fetch("/api/send", {
     method: "POST",
@@ -580,10 +591,12 @@ async function postSend(items: SelItem[], bundle: boolean): Promise<SendResult[]
     body: JSON.stringify({
       items: items.map(({ kind, msg_id, url }) => ({ kind, msg_id, url })),
       bundle,
+      notes: wantNotes(),
     }),
   });
   const data = await readJson(resp);
   if (!resp.ok) throw new Error(data.error ?? "server error");
+  notesQueued += Number(data.notes?.queued ?? 0);
   return data.results as SendResult[];
 }
 
@@ -594,6 +607,7 @@ async function sendItems(items: SelItem[]): Promise<void> {
 
   const bundled = bundleCb.checked && items.length > 1;
   const results: SendResult[] = [];
+  notesQueued = 0;
   progressStart(bundled);
   sendCount.textContent = bundled ? "…" : `0/${items.length}`;
   try {
@@ -623,14 +637,14 @@ async function sendItems(items: SelItem[]): Promise<void> {
     progressEnd();
   }
 
-  showSendToast(results);
+  showSendToast(results, notesQueued);
   for (const item of items) selected.delete(selKey(item.kind, item.msg_id, item.url));
   await loadNewsletters();
   updateSendBtn();
   sendThisBtn.disabled = currentPreview === null;
 }
 
-function showSendToast(results: SendResult[]): void {
+function showSendToast(results: SendResult[], notes = 0): void {
   const fails = results.filter((r) => !r.ok && !r.warning);
   const warnings = results.filter((r) => r.warning);
   const okCount = results.filter((r) => r.ok).length;
@@ -643,6 +657,7 @@ function showSendToast(results: SendResult[]): void {
         ? `${okCount} item${okCount === 1 ? "" : "s"} sent to Kindle`
         : `${okCount} sent · ${fails.length} failed`}</span></div>
     ${allOk ? "" : `<ul class="toast-fails">${fails.map((f) => `<li>${escapeHtml(f.title)}</li>`).join("")}</ul>`}
+    ${notes > 0 ? `<div class="toast-note">📓 ${notes} on the way to Llibreta</div>` : ""}
     ${warnings.map((w) => `<div class="toast-warn">⚠️ ${escapeHtml(w.detail)}</div>`).join("")}
     <div class="toast-actions"><button class="ghost toast-details">Details</button></div>`;
   let dismissed = false;
@@ -1222,7 +1237,14 @@ $("log-btn").addEventListener("click", async () => {
     <tr><td class="${mark(e.status)[0]}">${mark(e.status)[1]}</td>
     <td>${localDateTime(parseUtc(e.created_at))}</td><td>${escapeHtml(e.kind)}</td>
     <td>${escapeHtml(e.title)}${e.detail ? `<br><small>${escapeHtml(e.detail)}</small>` : ""}</td></tr>`);
-  modalContent.innerHTML = `<h3>Send log</h3>${waiting}<table>${rows.join("") || "<tr><td>Nothing sent yet.</td></tr>"}</table>`;
+  const notesSwitch = !notesEnabled ? "" : `
+    <label id="log-notes" class="switch"><input type="checkbox" id="log-notes-cb"${kindleNotesOn() ? " checked" : ""}>
+      <span class="switch-track" aria-hidden="true"></span>
+      <span class="switch-label">Keep what I send to Kindle as notes in Llibreta</span></label>`;
+  modalContent.innerHTML = `<h3>Send log</h3>${notesSwitch}${waiting}<table>${rows.join("") || "<tr><td>Nothing sent yet.</td></tr>"}</table>`;
+  const notesCb = document.getElementById("log-notes-cb") as HTMLInputElement | null;
+  notesCb?.addEventListener("change", () =>
+    localStorage.setItem("kindleNotes", notesCb.checked ? "on" : "off"));
   closeGuard = null; // this content replaced whatever the guard was protecting
   modal.showModal();
 });

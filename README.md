@@ -124,9 +124,16 @@ asked about later.
 - Saving happens behind the podcast, never in its way: the pieces wait in a
   queue and go one at a time. If the Llibreta can't be reached they are tried
   again (after a minute, then at longer intervals) for up to a week.
-- An article is saved once. A later podcast that includes it again skips it.
+- An article is saved once. A later podcast that includes it again skips it,
+  and so does sending it to the Kindle.
 - The log shows 📓 for each note saved, and how many are still waiting and why.
 - The queue holds an article's text only until the Llibreta has taken it.
+
+The same goes for the Kindle. With the block in place, whatever a send
+delivers is also saved as a note, through the same queue; the confirmation
+says how many are on their way. An item that failed to send is not saved. To
+turn it off, open **Log** and switch off **Keep what I send to Kindle as notes
+in Llibreta**.
 
 ### macOS app
 
