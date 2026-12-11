@@ -1,10 +1,10 @@
 import { createHash } from "crypto";
 import { existsSync, readFileSync, statSync, writeFileSync } from "fs";
 import path from "path";
-import { google } from "googleapis";
+import { auth, gmail as gmailApi, type gmail_v1 } from "@googleapis/gmail";
 import { DATA_DIR } from "./config";
 
-type OAuth2Client = InstanceType<typeof google.auth.OAuth2>;
+type OAuth2Client = InstanceType<typeof auth.OAuth2>;
 
 export const CREDENTIALS_PATH = path.join(DATA_DIR, "credentials.json");
 export const TOKEN_PATH = path.join(DATA_DIR, "token.json");
@@ -20,7 +20,7 @@ export function makeOAuthClient(redirectUri?: string): OAuth2Client {
     );
   }
   const creds = JSON.parse(readFileSync(CREDENTIALS_PATH, "utf8")).installed;
-  return new google.auth.OAuth2(creds.client_id, creds.client_secret, redirectUri);
+  return new auth.OAuth2(creds.client_id, creds.client_secret, redirectUri);
 }
 
 // One client per token.json version. A fresh client per request never learned
@@ -61,10 +61,10 @@ export function getAuth(): OAuth2Client {
   return client;
 }
 
-export type Gmail = ReturnType<typeof google.gmail>;
+export type Gmail = gmail_v1.Gmail;
 
 export function gmailClient(): Gmail {
-  return google.gmail({ version: "v1", auth: getAuth() });
+  return gmailApi({ version: "v1", auth: getAuth() });
 }
 
 /** Whether retrying the request requires a new interactive OAuth grant. */
@@ -103,7 +103,9 @@ export async function searchMessageIds(g: Gmail, q: string): Promise<string[]> {
 }
 
 export function listNewsletterIds(g: Gmail, label: string, daysBack: number): Promise<string[]> {
-  return searchMessageIds(g, `label:${label} newer_than:${daysBack}d`);
+  // Gmail's search syntax spells a label's spaces (and nesting slashes) as hyphens.
+  const name = label.trim().replace(/[\s/]+/g, "-");
+  return searchMessageIds(g, `label:${name} newer_than:${daysBack}d`);
 }
 
 function collectParts(part: any, mime: string, out: string[]): void {
@@ -126,11 +128,17 @@ export async function fetchMessage(g: Gmail, msgId: string) {
     const textParts: string[] = [];
     collectParts(payload, "text/plain", textParts);
     const joined = textParts.join("\n");
-    html = joined ? `<pre>${joined.replace(/</g, "&lt;")}</pre>` : "";
+    html = joined ? `<pre>${joined.replace(/&/g, "&amp;").replace(/</g, "&lt;")}</pre>` : "";
   }
+  // A missing or malformed Date header used to leave the mail undated and
+  // sorted to the bottom; Gmail's own receive time is always there.
   let dateIso = "";
-  const parsed = new Date(headers["date"] ?? "");
-  if (!isNaN(parsed.getTime())) dateIso = parsed.toISOString().slice(0, 19);
+  for (const candidate of [new Date(headers["date"] ?? ""), new Date(Number(res.data.internalDate))]) {
+    if (!isNaN(candidate.getTime())) {
+      dateIso = candidate.toISOString().slice(0, 19);
+      break;
+    }
+  }
 
   return {
     id: msgId,

@@ -5,8 +5,13 @@ import { JSDOM, VirtualConsole } from "jsdom";
 
 const quiet = new VirtualConsole();
 
-export function parseHtml(html: string, url?: string): Document {
-  return new JSDOM(html, { url, virtualConsole: quiet }).window.document;
+/**
+ * Pass bytes rather than a string when they came off the network: jsdom then
+ * picks the encoding from the Content-Type charset, a BOM or the page's own
+ * <meta>, instead of everything being read as UTF-8.
+ */
+export function parseHtml(html: string | Buffer, url?: string, contentType?: string): Document {
+  return new JSDOM(html, { url, contentType, virtualConsole: quiet }).window.document;
 }
 
 /** Raw textContent of an already-parsed document's body. */

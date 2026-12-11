@@ -8,7 +8,9 @@ const { noticeFlips } = require("../dist-server/bounces");
 const { unwrapTracking } = require("../dist-server/extract");
 const { epubFilename } = require("../dist-server/gmail");
 const { buildEpub } = require("../dist-server/epub");
-const { interstitialTarget } = require("../dist-server/fetchArticle");
+const { JSDOM } = require("jsdom");
+const { interstitialTarget, parsePage } = require("../dist-server/fetchArticle");
+const { isPrivateAddress, safeFetch, readCapped } = require("../dist-server/safeFetch");
 
 test("unwrapTracking follows tracker query params and path segments", () => {
   assert.equal(
@@ -86,6 +88,53 @@ test("buildEpub strips media and '>' inside attribute values", async () => {
   const xhtml = await chapterOf(`<p title="a > b">x</p><iframe src="https://e.x"></iframe><script>1</script>`);
   assert.doesNotMatch(xhtml, /<iframe|<script/);
   assert.match(xhtml, /title="a b"/);
+});
+
+test("buildEpub chapters stay well-formed XML on Outlook-style markup", async () => {
+  const xhtml = await chapterOf(`
+    <div xmlns="http://www.w3.org/1999/xhtml" xmlns:v="urn:x"><p fb:like="1" xml:lang="es">Hola<o:p>!</o:p></p></div>
+    <v:shape><v:textbox>vml</v:textbox></v:shape>
+    <p "="" a<b="1">odd</p><!-- a -- b --><p>ctl\u000b\u001f</p>`);
+  // Parsing as XML throws on anything malformed.
+  const doc = new JSDOM(xhtml, { contentType: "application/xhtml+xml" }).window.document;
+  assert.match(doc.body.textContent, /Hola!/);
+  assert.match(xhtml, /xml:lang="es"/);
+  assert.doesNotMatch(xhtml, /o:p|v:shape|fb:like|<!--/);
+});
+
+test("parsePage honours the page's own charset instead of assuming UTF-8", () => {
+  const latin1 = Buffer.from("<html><body><p>Cómo está España</p></body></html>", "latin1");
+  const byHeader = parsePage(latin1, "text/html; charset=ISO-8859-1", "https://e.example/");
+  assert.equal(byHeader.body.textContent, "Cómo está España");
+  const withMeta = Buffer.from(
+    '<html><head><meta charset="windows-1252"></head><body><p>Cómo está España</p></body></html>', "latin1");
+  assert.equal(parsePage(withMeta, "text/html", "https://e.example/").body.textContent, "Cómo está España");
+  const utf8 = Buffer.from("<html><body><p>Cómo está España</p></body></html>", "utf8");
+  assert.equal(parsePage(utf8, "", "https://e.example/").body.textContent, "Cómo está España");
+});
+
+test("isPrivateAddress separates local and private ranges from public ones", () => {
+  for (const ip of ["127.0.0.1", "10.1.2.3", "192.168.1.1", "172.16.0.9", "169.254.169.254",
+    "100.100.100.100", "0.0.0.0", "::1", "fd7a:115c:a1e0::1", "fe80::1", "::ffff:127.0.0.1", "not-an-ip"]) {
+    assert.equal(isPrivateAddress(ip), true, ip);
+  }
+  for (const ip of ["93.184.216.34", "8.8.8.8", "172.32.0.1", "2606:4700::1111"]) {
+    assert.equal(isPrivateAddress(ip), false, ip);
+  }
+});
+
+test("safeFetch refuses local targets, including numeric and bracketed forms", async () => {
+  for (const url of ["http://127.0.0.1:8377/api/log", "http://localhost:8377/", "http://[::1]/",
+    "http://2130706433/", "http://192.168.1.1/reboot", "file:///etc/passwd"]) {
+    await assert.rejects(safeFetch(url), /refusing to fetch/, url);
+  }
+});
+
+test("readCapped stops at the cap instead of buffering the whole body", async () => {
+  assert.equal((await readCapped(new Response("hello"), 10)).toString(), "hello");
+  assert.equal(await readCapped(new Response("x".repeat(1000)), 100), null);
+  const declared = new Response("x", { headers: { "content-length": "999999" } });
+  assert.equal(await readCapped(declared, 100), null);
 });
 
 const HS_PAGE = "https://cXK-504.na1.hubspotlinks.com/Ctc/OQ+113/cXK-504/VX3g0M4";

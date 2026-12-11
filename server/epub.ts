@@ -2,10 +2,11 @@
 // JSZip-built EPUB 3 with NCX fallback, book CSS, embedded images. The only
 // omission is the canvas-drawn cover (no canvas in Node).
 import JSZip from "jszip";
-import { JSDOM } from "jsdom";
 import { randomUUID } from "crypto";
 import sharp from "sharp";
 import { FETCH_HEADERS } from "./fetchArticle";
+import { parseHtml } from "./html";
+import { readCapped, safeFetch } from "./safeFetch";
 
 const BOOK_CSS = `
 body { font-family: Georgia, "Times New Roman", serif; line-height: 1.6; margin: 5%; }
@@ -70,16 +71,16 @@ export async function buildEpub(
     const sourceNote = section.sourceUrl
       ? `<p class="source-note">Source: <a href="${escAttr(section.sourceUrl)}">${escXml(section.sourceUrl)}</a></p>`
       : "";
-    const dom = new JSDOM(`${section.html}\n${sourceNote}`);
-    const doc = dom.window.document;
+    const doc = parseHtml(`${section.html}\n${sourceNote}`);
     stripKindleIncompatible(doc);
     await embedImages(doc, images, oebps, counter);
 
-    const serializer = new dom.window.XMLSerializer();
+    const serializer = new doc.defaultView!.XMLSerializer();
     let inner = "";
     doc.body.childNodes.forEach((node) => {
       inner += serializer.serializeToString(node);
     });
+    inner = inner.replace(XML_INVALID, "");
 
     oebps.file(
       file,
@@ -138,17 +139,47 @@ function stripKindleIncompatible(doc: Document): void {
     .querySelectorAll("audio, source, canvas, embed, iframe, object, script, svg, form")
     .forEach((el) => el.remove());
   flattenLayoutTables(doc);
+  dropXmlHostileMarkup(doc);
   // Amazon's converter crashes (E999) when an attribute value contains '>'
   // and other attributes follow it — even as the legal XHTML entity &gt;;
   // its tokenizer apparently decodes entities before splitting tags.
   // Diagnosed 2026-07-28 from alt="… > Card Image" on an OpenAI article.
   doc.querySelectorAll("*").forEach((el) => {
     for (const attr of [...el.attributes]) {
+      // A literal xmlns on an HTML element would be serialized next to the
+      // serializer's own, and a duplicate attribute is malformed too.
+      const strayXmlns = attr.name === "xmlns" && attr.namespaceURI === null;
+      if (strayXmlns || (!XML_NAME.test(attr.name) && attr.name !== "xml:lang")) {
+        el.removeAttributeNode(attr);
+        continue;
+      }
       if (/[<>]/.test(attr.value)) {
         el.setAttribute(attr.name, attr.value.replace(/[<>]/g, " ").replace(/\s+/g, " ").trim());
       }
     }
   });
+}
+
+// An element or attribute name XML accepts without a namespace declaration.
+const XML_NAME = /^[A-Za-z_][\w.-]*$/;
+
+/**
+ * Chapters are serialized as XHTML, and HTML lets through markup that XML
+ * calls malformed. Word- and Outlook-authored mail is full of it: <o:p> and
+ * <v:shape> elements whose prefix is never declared, and comments containing
+ * "--". One of either makes the whole chapter unparseable, which Amazon
+ * answers by bouncing the book. Prefixed elements are unwrapped (their text
+ * stays), comments carry nothing a reader sees; hostile attribute names are
+ * dropped in the attribute pass of stripKindleIncompatible.
+ */
+function dropXmlHostileMarkup(doc: Document): void {
+  const walker = doc.createTreeWalker(doc.body, 128 /* NodeFilter.SHOW_COMMENT */);
+  const comments: Node[] = [];
+  while (walker.nextNode()) comments.push(walker.currentNode);
+  for (const comment of comments) comment.parentNode?.removeChild(comment);
+  for (const el of [...doc.body.querySelectorAll("*")]) {
+    if (!XML_NAME.test(el.localName)) el.replaceWith(...[...el.childNodes]);
+  }
 }
 
 /**
@@ -210,15 +241,17 @@ const MAX_EDGE_PX = 1800;
  * like unfetchable ones.
  */
 async function kindleSafeImage(
-  buf: Buffer, ct: string,
+  buf: Buffer,
 ): Promise<{ buf: Buffer; mediaType: string; ext: string } | null> {
   try {
     const meta = await sharp(buf).metadata();
     const fits = (meta.width ?? Infinity) <= MAX_EDGE_PX && (meta.height ?? Infinity) <= MAX_EDGE_PX;
     if (fits) {
-      if (ct === "image/gif") return { buf, mediaType: "image/gif", ext: "gif" };
-      if (ct === "image/png") return { buf, mediaType: "image/png", ext: "png" };
-      if (ct === "image/jpeg" && !isProgressiveJpeg(buf)) {
+      // By what the bytes are, not what the server called them: a CDN that
+      // answers "image/png" with WebP would otherwise be embedded as-is.
+      if (meta.format === "gif") return { buf, mediaType: "image/gif", ext: "gif" };
+      if (meta.format === "png") return { buf, mediaType: "image/png", ext: "png" };
+      if (meta.format === "jpeg" && !isProgressiveJpeg(buf)) {
         return { buf, mediaType: "image/jpeg", ext: "jpg" };
       }
     }
@@ -267,31 +300,19 @@ type Fetched = { buf: Buffer; mediaType: string; ext: string } | null;
 /** Download with a size cap enforced while streaming, not after buffering. */
 async function fetchImage(src: string): Promise<Fetched> {
   try {
-    const res = await fetch(src, {
+    const res = await safeFetch(src, {
       headers: FETCH_HEADERS,
-      redirect: "follow",
       signal: AbortSignal.timeout(20_000),
     });
-    const ct = (res.headers.get("content-type") ?? "").split(";")[0].trim();
-    const declared = Number(res.headers.get("content-length") ?? 0);
-    if (!res.ok || !ct.startsWith("image/") || declared > MAX_IMAGE_BYTES || !res.body) {
+    const ct = (res.headers.get("content-type") ?? "").split(";")[0].trim().toLowerCase();
+    // Some CDNs serve images untyped; sharp decides what the bytes really are.
+    const plausible = ct.startsWith("image/") || ct === "" || ct === "application/octet-stream";
+    if (!res.ok || !plausible) {
       await res.body?.cancel().catch(() => {});
       return null;
     }
-    const chunks: Uint8Array[] = [];
-    let size = 0;
-    const reader = res.body.getReader();
-    for (;;) {
-      const { done, value } = await reader.read();
-      if (done) break;
-      size += value.byteLength;
-      if (size > MAX_IMAGE_BYTES) {
-        await reader.cancel().catch(() => {});
-        return null;
-      }
-      chunks.push(value);
-    }
-    return await kindleSafeImage(Buffer.concat(chunks), ct);
+    const buf = await readCapped(res, MAX_IMAGE_BYTES);
+    return buf && buf.length > 0 ? await kindleSafeImage(buf) : null;
   } catch {
     return null;
   }
@@ -410,5 +431,9 @@ ${points}
 }
 
 const pad = (n: number) => String(n).padStart(3, "0");
-const escXml = (s: string) => s.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
+// Characters XML 1.0 forbids outright. HTML tolerates them, so they turn up in
+// scraped titles and bodies, and one is enough to make the chapter malformed.
+const XML_INVALID = /[\u0000-\u0008\u000B\u000C\u000E-\u001F\uFFFE\uFFFF]/g;
+const escXml = (s: string) =>
+  s.replace(XML_INVALID, "").replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
 const escAttr = (s: string) => escXml(s).replace(/"/g, "&quot;");

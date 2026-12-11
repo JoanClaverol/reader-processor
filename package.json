@@ -27,10 +27,10 @@
     "typescript": "^5.9.3"
   },
   "dependencies": {
+    "@googleapis/gmail": "^22.1.0",
     "@mozilla/readability": "^0.6.0",
     "better-sqlite3": "^12.11.1",
     "express": "^5.2.1",
-    "googleapis": "^173.0.0",
     "jsdom": "^29.1.1",
     "jszip": "^3.10.2",
     "sharp": "^0.35.5",

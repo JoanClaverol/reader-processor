@@ -1,5 +1,4 @@
 // Parse newsletter HTML: extract candidate article links, clean bodies.
-import { JSDOM } from "jsdom";
 import { parseHtml, textOfDoc, wordCountOfText } from "./html";
 
 // Substrings in link text that mark navigation/housekeeping, not articles.
@@ -146,8 +145,7 @@ function extractLinksFromDoc(doc: Document, subject: string): ExtractedLink[] {
  * only scripts, tracking pixels, and hidden elements are removed.
  */
 export function cleanNewsletterHtml(html: string, _subject = ""): string {
-  const dom = new JSDOM(html);
-  const doc = dom.window.document;
+  const doc = parseHtml(html);
   for (const el of [...doc.querySelectorAll("script, iframe, form")]) el.remove();
   for (const img of [...doc.querySelectorAll("img")]) {
     const w = img.getAttribute("width") ?? "";
