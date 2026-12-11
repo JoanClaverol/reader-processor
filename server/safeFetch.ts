@@ -45,17 +45,41 @@ async function assertPublic(url: URL): Promise<void> {
 const REDIRECTS = new Set([301, 302, 303, 307, 308]);
 const MAX_REDIRECTS = 10;
 
+export const BROWSER_UA =
+  "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 " +
+  "(KHTML, like Gecko) Version/17.4 Safari/605.1.15";
+
+export interface SafeFetchOptions {
+  /**
+   * Cookie to send to this exact hop, or null. Asked again at every redirect,
+   * so a session for one site can never ride a redirect to another.
+   */
+  cookieFor?: (url: URL) => string | null;
+  /** false returns the first response as it is, redirect or not. */
+  follow?: boolean;
+}
+
 /**
  * fetch() that follows redirects itself so every hop is checked. The returned
  * response's `url` is where the chain ended, as with redirect: "follow".
  */
-export async function safeFetch(url: string, init: RequestInit = {}): Promise<Response> {
+export async function safeFetch(
+  url: string, init: RequestInit = {}, opts: SafeFetchOptions = {},
+): Promise<Response> {
   let current = new URL(url);
   for (let hop = 0; hop <= MAX_REDIRECTS; hop++) {
     await assertPublic(current);
-    const resp = await fetch(current, { ...init, redirect: "manual" });
+    let hopInit: RequestInit = { ...init, redirect: "manual" };
+    if (opts.cookieFor) {
+      const headers = new Headers(init.headers);
+      headers.delete("cookie");
+      const cookie = opts.cookieFor(current);
+      if (cookie) headers.set("cookie", cookie);
+      hopInit = { ...hopInit, headers };
+    }
+    const resp = await fetch(current, hopInit);
     const location = resp.headers.get("location");
-    if (!REDIRECTS.has(resp.status) || !location) return resp;
+    if (opts.follow === false || !REDIRECTS.has(resp.status) || !location) return resp;
     await resp.body?.cancel().catch(() => {});
     current = new URL(location, current);
   }

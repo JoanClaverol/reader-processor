@@ -54,6 +54,11 @@ function conn(): Database.Database {
       /* column already exists */
     }
     try {
+      db.exec("ALTER TABLE articles ADD COLUMN authed INTEGER");
+    } catch {
+      /* column already exists */
+    }
+    try {
       db.exec("ALTER TABLE sent ADD COLUMN filename TEXT");
     } catch {
       /* column already exists */
@@ -117,21 +122,30 @@ export function cacheMessage(msg: CachedMessage): void {
     .run(msg.id, msg.sender, msg.subject, msg.date_iso, msg.html, now());
 }
 
-export function getArticle(url: string): { final_url: string; title: string; html: string } | null {
+export interface CachedArticle {
+  final_url: string;
+  title: string;
+  html: string;
+  /** Holds what a subscriber sees: fetched signed in, or pasted by the user. */
+  authed: boolean;
+}
+
+export function getArticle(url: string): CachedArticle | null {
   const row = conn().prepare("SELECT * FROM articles WHERE url = ?").get(url) as
-    | { final_url: string; title: string; html: string }
+    | { final_url: string; title: string; html: string; authed: number | null }
     | undefined;
-  return row ?? null;
+  return row ? { ...row, authed: !!row.authed } : null;
 }
 
 export function putArticle(
   url: string, finalUrl: string, title: string, html: string, wordCount: number,
+  authed = false,
 ): void {
   conn()
     .prepare(
-      "INSERT OR REPLACE INTO articles (url, final_url, title, html, fetched_at, word_count) VALUES (?, ?, ?, ?, ?, ?)",
+      "INSERT OR REPLACE INTO articles (url, final_url, title, html, fetched_at, word_count, authed) VALUES (?, ?, ?, ?, ?, ?, ?)",
     )
-    .run(url, finalUrl, title, html, now(), wordCount);
+    .run(url, finalUrl, title, html, now(), wordCount, authed ? 1 : 0);
 }
 
 /** word_count for every cached article, keyed by request URL. */
