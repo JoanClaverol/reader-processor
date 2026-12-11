@@ -31,6 +31,27 @@ CREATE TABLE IF NOT EXISTS bounces (
     msg_id TEXT PRIMARY KEY,
     processed_at TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS note_outbox (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    external_id TEXT NOT NULL UNIQUE,
+    message_id TEXT NOT NULL,
+    kind TEXT NOT NULL,
+    url TEXT,
+    title TEXT NOT NULL,
+    source TEXT NOT NULL,
+    via TEXT,
+    channel TEXT NOT NULL,
+    collection TEXT,
+    text TEXT NOT NULL,
+    attempts INTEGER NOT NULL DEFAULT 0,
+    last_error TEXT,
+    next_try_at TEXT NOT NULL,
+    created_at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS noted (
+    external_id TEXT PRIMARY KEY,
+    created_at TEXT NOT NULL
+);
 `;
 
 export interface CachedMessage {
@@ -95,9 +116,15 @@ const CACHE_TTL_DAYS = 7;
 
 function pruneCaches(conn: Database.Database): void {
   const cutoff = new Date(Date.now() - CACHE_TTL_DAYS * 86_400_000).toISOString().slice(0, 19);
+  // The sender gives up on a note after a week and says so in the log; this
+  // is for the notes nobody is sending any more, because the [llibreta] block
+  // was taken out of the config. Their text must not outstay the caches.
+  const stranded = new Date(Date.now() - (CACHE_TTL_DAYS + 1) * 86_400_000)
+    .toISOString().slice(0, 19);
   const gone =
     conn.prepare("DELETE FROM messages WHERE fetched_at < ?").run(cutoff).changes +
-    conn.prepare("DELETE FROM articles WHERE fetched_at < ?").run(cutoff).changes;
+    conn.prepare("DELETE FROM articles WHERE fetched_at < ?").run(cutoff).changes +
+    conn.prepare("DELETE FROM note_outbox WHERE created_at < ?").run(stranded).changes;
   if (gone > 0) conn.exec("VACUUM");
 }
 
@@ -230,4 +257,98 @@ export function sentKeys(): Set<string> {
 
 export function recentLog(limit = 100): unknown[] {
   return conn().prepare("SELECT * FROM sent ORDER BY id DESC LIMIT ?").all(limit);
+}
+
+// ---------- notes on their way to the Llibreta ----------
+// An article waits here, text and all, only until the Llibreta has taken it;
+// then the row goes and the log keeps one line. The text has to be held
+// because the article cache it came from is pruned, and the Llibreta's server
+// may be away for longer than a request can wait.
+
+export interface NotePiece {
+  /** What makes two saves the same article: its URL, or gmail:<id> for a whole newsletter. */
+  externalId: string;
+  messageId: string;
+  kind: string;
+  url: string | null;
+  title: string;
+  source: string;
+  via: string | null;
+  channel: string;
+  collection: string | null;
+  text: string;
+}
+
+export interface OutboxRow extends NotePiece {
+  id: number;
+  attempts: number;
+  lastError: string | null;
+  createdAt: string;
+}
+
+const iso = (ms: number) => new Date(ms).toISOString().slice(0, 19);
+
+/** False when this article is already waiting or was already saved. */
+export function enqueueNote(piece: NotePiece, nowMs = Date.now()): boolean {
+  if (conn().prepare("SELECT 1 FROM noted WHERE external_id = ?").get(piece.externalId)) {
+    return false;
+  }
+  const info = conn()
+    .prepare(
+      `INSERT OR IGNORE INTO note_outbox
+         (external_id, message_id, kind, url, title, source, via, channel, collection, text,
+          next_try_at, created_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    )
+    .run(
+      piece.externalId, piece.messageId, piece.kind, piece.url, piece.title, piece.source,
+      piece.via, piece.channel, piece.collection, piece.text, iso(nowMs), iso(nowMs),
+    );
+  return info.changes > 0;
+}
+
+/** The next note whose turn has come, oldest first. */
+export function nextDueNote(nowMs = Date.now()): OutboxRow | null {
+  const r = conn()
+    .prepare("SELECT * FROM note_outbox WHERE next_try_at <= ? ORDER BY next_try_at, id LIMIT 1")
+    .get(iso(nowMs)) as Record<string, any> | undefined;
+  if (!r) return null;
+  return {
+    id: r.id, externalId: r.external_id, messageId: r.message_id, kind: r.kind, url: r.url,
+    title: r.title, source: r.source, via: r.via, channel: r.channel, collection: r.collection,
+    text: r.text, attempts: r.attempts, lastError: r.last_error, createdAt: r.created_at,
+  };
+}
+
+export function noteRetryLater(id: number, error: string, nextTryMs: number): void {
+  conn()
+    .prepare("UPDATE note_outbox SET attempts = attempts + 1, last_error = ?, next_try_at = ? WHERE id = ?")
+    .run(error.slice(0, 500), iso(nextTryMs), id);
+}
+
+/**
+ * The note left the outbox: taken by the Llibreta ('note') or given up on
+ * ('error'). A taken one is remembered by its external id alone, which is
+ * what keeps a later podcast from sending the same article again; one given
+ * up on is not, so ticking it again tries again.
+ */
+export function noteSettled(row: OutboxRow, status: "note" | "error", detail: string): void {
+  const db = conn();
+  db.transaction(() => {
+    db.prepare("DELETE FROM note_outbox WHERE id = ?").run(row.id);
+    if (status === "note") {
+      db.prepare("INSERT OR IGNORE INTO noted (external_id, created_at) VALUES (?, ?)")
+        .run(row.externalId, now());
+    }
+    recordSent(row.messageId, row.kind, row.url, row.title, status, detail);
+  })();
+}
+
+export function outboxSummary(): { waiting: number; lastError: string | null } {
+  const db = conn();
+  const { n } = db.prepare("SELECT COUNT(*) AS n FROM note_outbox").get() as { n: number };
+  const failing = db
+    .prepare("SELECT last_error FROM note_outbox WHERE last_error IS NOT NULL ORDER BY id DESC LIMIT 1")
+    .get() as { last_error: string } | undefined;
+  return { waiting: n, lastError: failing?.last_error ?? null };
 }
