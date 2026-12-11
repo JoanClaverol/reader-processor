@@ -225,7 +225,7 @@ interface SendItem {
 function isSendItem(x: unknown): x is SendItem {
   const item = x as Partial<SendItem> | null;
   return (
-    typeof item?.msg_id === "string" &&
+    typeof item?.msg_id === "string" && item.msg_id !== "" &&
     (item.kind === "body" || (item.kind === "link" && typeof item.url === "string"))
   );
 }
